@@ -69,3 +69,93 @@ for pat in ("DroidFishApp/src/main/assets/nn-*.nnue",
         log.append(f"удалён {f.name}")
 
 print("\n".join(log) if log else "всё уже применено")
+
+# 6.Battle: per-side search limits
+p, t = load("DroidFishApp/src/main/java/org/petero/droidfish/engine/DroidComputerPlayer.java")
+orig = t
+t = sub(t, "private EngineState engineState = new EngineState();",
+        'private String whiteSearchLimit = "";\n'
+        '    private String blackSearchLimit = "";\n'
+        '    /** "nodes N", "depth N", "movetime N", or empty = play on the clock. */\n'
+        '    public final void setSearchLimits(String white, String black) {\n'
+        '        whiteSearchLimit = white.trim();\n'
+        '        blackSearchLimit = black.trim();\n'
+        '    }\n'
+        '\n'
+        '    private EngineState engineState = new EngineState();')
+m = re.search(r"StringBuilder goStr = new StringBuilder\(96\);.*?"
+              r"uciEngine\.writeLineToEngine\(goStr\.toString\(\)\);", t, re.DOTALL)
+if not m:
+    sys.exit("НЕ НАЙДЕНО: go-блок в DroidComputerPlayer")
+new_go = (
+ 'StringBuilder goStr = new StringBuilder(96);\n'
+ 'boolean limitWtm = sr.currPos.whiteMove ^ (sr.ponderMove != null);\n'
+ 'String searchLimit = limitWtm ? whiteSearchLimit : blackSearchLimit;\n'
+ 'if (searchLimit.length() > 0) {\n'
+ 'goStr.append("go ");\n'
+ 'goStr.append(searchLimit);\n'
+ '} else {\n'
+ 'goStr.append(String.format(Locale.US, "go wtime %d btime %d", sr.wTime, sr.bTime));\n'
+ 'if (sr.wInc > 0)\n'
+ 'goStr.append(String.format(Locale.US, " winc %d", sr.wInc));\n'
+ 'if (sr.bInc > 0)\n'
+ 'goStr.append(String.format(Locale.US, " binc %d", sr.bInc));\n'
+ 'if (sr.movesToGo > 0)\n'
+ 'goStr.append(String.format(Locale.US, " movestogo %d", sr.movesToGo));\n'
+ 'if (sr.ponderMove != null)\n'
+ 'goStr.append(" ponder");\n'
+ '}\n'
+ 'if (sr.searchMoves != null) {\n'
+ 'goStr.append(" searchmoves");\n'
+ 'for (Move m : sr.searchMoves) {\n'
+ "goStr.append(' ');\n"
+ 'goStr.append(TextIO.moveToUCIString(m));\n'
+ '}\n'
+ '}\n'
+ 'uciEngine.writeLineToEngine(goStr.toString());')
+t = t[:m.start()] + new_go + t[m.end():]
+save(p, orig, t, "DroidComputerPlayer: per-side limits")
+
+p, t = load("DroidFishApp/src/main/java/org/petero/droidfish/gamelogic/DroidChessController.java")
+orig = t
+t = sub(t, "private int numPV = 1;",
+        'private int numPV = 1;\n'
+        '    private String whiteSearchLimit = "";\n'
+        '    private String blackSearchLimit = "";')
+t = sub(t, "computerPlayer.setBookOptions(bookOptions);",
+        "computerPlayer.setBookOptions(bookOptions);\n"
+        "            computerPlayer.setSearchLimits(whiteSearchLimit, blackSearchLimit);")
+t = sub(t, "public final synchronized void setMultiPVMode(int numPV) {",
+        'public final synchronized void setSearchLimits(String white, String black) {\n'
+        '        whiteSearchLimit = white;\n'
+        '        blackSearchLimit = black;\n'
+        '        if (computerPlayer != null)\n'
+        '            computerPlayer.setSearchLimits(white, black);\n'
+        '    }\n'
+        '\n'
+        '    public final synchronized void setMultiPVMode(int numPV) {')
+save(p, orig, t, "DroidChessController: setSearchLimits")
+
+p, t = load("DroidFishApp/src/main/java/org/petero/droidfish/DroidFish.java")
+orig = t
+t = sub(t, "ctrl.setMultiPVMode(numPV);",
+        'ctrl.setMultiPVMode(numPV);\n'
+        '        ctrl.setSearchLimits(settings.getString("whiteSearchLimit", ""),\n'
+        '                settings.getString("blackSearchLimit", ""));')
+save(p, orig, t, "DroidFish: read limits from prefs")
+
+p, t = load("DroidFishApp/src/main/res/xml/preferences.xml")
+orig = t
+frag = ('    <EditTextPreference android:key="whiteSearchLimit"\n'
+        '        android:title="White search limit"\n'
+        '        android:summary="nodes 1000000 / depth 20 / movetime 5000 / empty = clock"\n'
+        '        android:defaultValue="" />\n'
+        '    <EditTextPreference android:key="blackSearchLimit"\n'
+        '        android:title="Black search limit"\n'
+        '        android:summary="nodes 100000 / depth 18 / movetime 3000 / empty = clock"\n'
+        '        android:defaultValue="" />\n')
+i = t.rfind("</PreferenceScreen>")
+if i < 0:
+    sys.exit("НЕ НАЙДЕНО: </PreferenceScreen>")
+t = t[:i] + frag + t[i:]
+save(p, orig, t, "preferences.xml: battle limits")
