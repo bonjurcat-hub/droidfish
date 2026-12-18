@@ -159,3 +159,59 @@ if i < 0:
     sys.exit("НЕ НАЙДЕНО: </PreferenceScreen>")
 t = t[:i] + frag + t[i:]
 save(p, orig, t, "preferences.xml: battle limits")
+
+# 7. Битвы: свой движок на сторону
+p, t = load("DroidFishApp/src/main/java/org/petero/droidfish/gamelogic/DroidChessController.java")
+orig = t
+t = sub(t, 'private String engine = "";',
+        'private String engine = "";\n    private String engineBlack = "";')
+t = sub(t, "/** Set engine strength. Restart computer thinking if appropriate. */",
+        '/** Set engine for black moves; empty = same as white engine. */\n'
+        '    public final synchronized void setEngineBlack(String engine) {\n'
+        '        if (!engine.equals(this.engineBlack)) {\n'
+        '            this.engineBlack = engine;\n'
+        '            restartSearch();\n'
+        '        }\n'
+        '    }\n'
+        '\n'
+        '    private String engineForSide(boolean whiteToMove) {\n'
+        '        if (engineBlack.isEmpty())\n'
+        '            return engine;\n'
+        '        return whiteToMove ? engine : engineBlack;\n'
+        '    }\n'
+        '\n'
+        '    /** Set engine strength. Restart computer thinking if appropriate. */')
+t = resub(t, r"game\.haveDrawOffer\(\), engine, numPV\);",
+          "game.haveDrawOffer(), engineForSide(game.currPos().whiteMove), numPV);")
+t = resub(t, r"gui\.ponderMode\(\), fPonderMove,\s*engine, getEloToUse\(\)\);",
+          "gui.ponderMode(), fPonderMove,\n            engineForSide(currPos.whiteMove ^ (fPonderMove != null)), getEloToUse());")
+save(p, orig, t, "DroidChessController: per-side engine")
+
+p, t = load("DroidFishApp/src/main/java/org/petero/droidfish/DroidFish.java")
+orig = t
+t = resub(t, r"String engine = settings\.getString\(\"engine\", \"cuckoochess\"\);\s*setEngine\(engine\);",
+          "String engine = settings.getString(\"engine\", \"cuckoochess\");\n        setEngine(engine);\n        setEngineBlackFromPrefs();")
+t = sub(t, "private void setEngineTitle(String engine, int elo) {",
+        'private void setEngineBlackFromPrefs() {\n'
+        '        String eb = settings.getString("engineBlack", "");\n'
+        '        if (!storageAvailable())\n'
+        '            eb = "";\n'
+        '        else if (!eb.isEmpty() && !eb.contains("/"))\n'
+        '            eb = Environment.getExternalStorageDirectory() + File.separator + engineDir + File.separator + eb;\n'
+        '        ctrl.setEngineBlack(eb);\n'
+        '    }\n'
+        '\n'
+        '    private void setEngineTitle(String engine, int elo) {')
+save(p, orig, t, "DroidFish: black engine pref")
+
+p, t = load("DroidFishApp/src/main/res/xml/preferences.xml")
+orig = t
+frag = ('    <EditTextPreference android:key="engineBlack"\n'
+        '        android:title="Black engine (empty = same as white)"\n'
+        '        android:summary="File name in DroidFish/uci or full path"\n'
+        '        android:defaultValue="" />\n')
+i = t.rfind("</PreferenceScreen>")
+if i < 0:
+    sys.exit("НЕ НАЙДЕНО: </PreferenceScreen>")
+t = t[:i] + frag + t[i:]
+save(p, orig, t, "preferences.xml: black engine")
