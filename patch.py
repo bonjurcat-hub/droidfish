@@ -214,7 +214,7 @@ t = t.replace('getString("engine", "stockfish")', 'getString("engine", "cuckooch
 t = t.replace('engine = "stockfish";', 'engine = "cuckoochess";')
 t = resub(t, r'[ \t]*ids\.add\("stockfish"\);[^\n]*\n', "")
 t = resub(t, r'"stockfish"\.equals\(name\)\s*\|\|\s*', "")
-t = resub(t, r'if \(!"stockfish"\.equals\(engine\) && !"cuckoochess"\.equals\(engine\)\s*\n\s*engine = "stockfish";',
+t = resub(t, r'if \(!"stockfish"\.equals\(engine\) && !"cuckoochess"\.equals\(engine\)\s*\n\s*engine = "(?:stockfish|cuckoochess)";',
           'if (!"maia3".equals(engine) && !"cuckoochess".equals(engine))\n                engine = "cuckoochess";')
 t = sub(t, 'ids.add("cuckoochess"); items.add(getString(R.string.cuckoochess_engine));',
         'ids.add("cuckoochess"); items.add(getString(R.string.cuckoochess_engine));\n        ids.add("maia3"); items.add("Maia3 (NN)");')
