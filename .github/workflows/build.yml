@@ -17,19 +17,19 @@ jobs:
       - name: Apply local patches
         run: python patch.py .
 
-      - name: Set up JDK 17 for Android SDK
+      - name: Set up JDK 17 (for sdkmanager)
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Install Android SDK packages
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses >/dev/null 2>&1 || true
+          "$SDKM" "platforms;android-28" "build-tools;30.0.3" "ndk;23.1.7779620"
 
-      - name: Install SDK and NDK
-        run: sdkmanager "platforms;android-28" "build-tools;30.0.3" "ndk;23.1.7779620"
-
-      - name: Set up JDK 11 for Gradle
+      - name: Set up JDK 11 (for Gradle)
         uses: actions/setup-java@v4
         with:
           distribution: temurin
