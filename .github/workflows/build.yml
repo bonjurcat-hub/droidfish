@@ -1,0 +1,20 @@
+name: build
+on: workflow_dispatch
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.11' }
+      - run: python patch.py .
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '11' }
+      - uses: android-actions/setup-android@v3
+      - run: sdkmanager "platforms;android-28" "build-tools;30.0.3" "ndk;23.1.7779620"
+      - run: chmod +x gradlew
+      - run: ./gradlew :DroidFishApp:assembleDebug --no-daemon --stacktrace -Dorg.gradle.jvmargs=-Xmx3g
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk
+          path: DroidFishApp/build/outputs/apk/debug/*.apk
