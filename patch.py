@@ -265,7 +265,7 @@ t = resub(
     '                        synchronized (lastStderr) {\n'
     '                            if (lastStderr.length() > 1024)\n'
     '                                lastStderr.delete(0, lastStderr.length() - 512);\n'
-    '                            lastStderr.append(line).append(\'\\n\');\n'
+    '                            lastStderr.append(line).append("\\n");\n'
     '                        }\n'
     '                    }\n'
     '                } catch (IOException ignore) {\n'
