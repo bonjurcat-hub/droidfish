@@ -1645,6 +1645,7 @@ import numpy as np
 import onnxruntime as ort
 import torch
 import torch.nn.functional as F
+from torch.nn import RMSNorm
 from maia3.models import MHA
 from maia3.model_registry import (resolve_model_spec, apply_model_config,
                                   resolve_checkpoint_path)
@@ -1670,6 +1671,12 @@ def manual_mha(self, query, key=None, value=None, need_weights=False,
     return mha.out_proj(out), None
 
 
+def manual_rms_norm(self, x):
+    eps = self.eps if self.eps is not None else float(torch.finfo(x.dtype).eps)
+    y = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps)
+    return y * self.weight if self.weight is not None else y
+
+
 ap = argparse.ArgumentParser()
 ap.add_argument("--model", default="maia3-5m")
 ap.add_argument("--out", default="maia3.onnx")
@@ -1691,6 +1698,7 @@ with torch.no_grad():
     ref1 = model(tok1, elo1, elo1)
     ref3 = model(tok3, elo3, elo3)
     MHA.forward = manual_mha
+    RMSNorm.forward = manual_rms_norm
     got1 = model(tok1, elo1, elo1)
     got3 = model(tok3, elo3, elo3)
 
