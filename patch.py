@@ -1639,7 +1639,7 @@ public class Maia3Engine extends UCIEngineBase {
 write("DroidFishApp/src/main/java/org/petero/droidfish/engine/Maia3Engine.java",
       JAVA, "Maia3Engine.java")
 
-# ---------- 11. tools/export_onnx.py (tests B=1 and B=3, dynamo=False) ----------
+# ---------- 11. tools/export_onnx.py (tests B=1 and B=3) ----------
 EXPORT = r'''import argparse
 import numpy as np
 import onnxruntime as ort
