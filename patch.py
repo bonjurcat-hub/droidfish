@@ -1639,7 +1639,7 @@ public class Maia3Engine extends UCIEngineBase {
 write("DroidFishApp/src/main/java/org/petero/droidfish/engine/Maia3Engine.java",
       JAVA, "Maia3Engine.java")
 
-# ---------- 11. tools/export_onnx.py (tests B=1 and B=3) ----------
+# ---------- 11. tools/export_onnx.py (tests B=1 and B=3, dynamo=False) ----------
 EXPORT = r'''import argparse
 import numpy as np
 import onnxruntime as ort
@@ -1704,7 +1704,8 @@ names = ["tokens", "self_elos", "oppo_elos",
 torch.onnx.export(model, (tok1, elo1, elo1), a.out,
                   input_names=names[:3], output_names=names[3:],
                   dynamic_axes={n: {0: "batch"} for n in names},
-                  opset_version=17, do_constant_folding=True)
+                  opset_version=17, do_constant_folding=True,
+                  dynamo=False)
 
 sess = ort.InferenceSession(a.out, providers=["CPUExecutionProvider"])
 for label, tok, elo, got in [("B=1", tok1, elo1, got1), ("B=3", tok3, elo3, got3)]:
