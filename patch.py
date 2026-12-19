@@ -1,11 +1,23 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""DroidFish patches: Maia3 ONNX engine, pro UCI options, lc0 args, battles."""
-import re, sys
+"""DroidFish patches:
+- Removes built-in Stockfish (keeps GTB, RTB, nativeutil).
+- Adds in-process Maia3 ONNX engine (fixed shapes, batching, top-p, MultiPV).
+- Full Lc0 pro/hidden support without touching files:
+    * auto --show-hidden for lc0/leela binaries & OEX packages
+    * Extra UCI setoptions field sent directly (bypasses options.contains())
+    * blocks ConfigFile in EditOptions, keeps real binary name, captures stderr
+    * exposes UCI_* (UCI_ShowWDL, UCI_ShowMovesLeft) in proMode
+    * handles >32-bit spin options as StringOption
+- Dual persistent DroidComputerPlayer instances for TWO_COMPUTERS battles.
+"""
+import re
+import sys
 from pathlib import Path
 
 ROOT = Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
 log = []
+
 
 def load(rel):
     p = ROOT / rel
@@ -13,21 +25,29 @@ def load(rel):
         sys.exit(f"NO FILE: {rel}")
     return p, p.read_text(encoding="utf-8")
 
+
 def save(p, old, new, tag):
     if new != old:
         p.write_text(new, encoding="utf-8")
         log.append(tag)
 
+
 def sub(t, old, new):
-    if old in t: return t.replace(old, new)
-    if new in t: return t
-    sys.exit(f"NOT FOUND: {old[:70]!r}")
+    if old in t:
+        return t.replace(old, new)
+    if new in t:
+        return t
+    sys.exit(f"NOT FOUND: {old[:80]!r}")
+
 
 def resub(t, pat, new, flags=0):
+    if new in t:
+        return t
     out, n = re.subn(pat, new, t, flags=flags)
-    if n == 0 and new not in t:
-        sys.exit(f"NOT FOUND (re): {pat[:70]}")
+    if n == 0:
+        sys.exit(f"NOT FOUND (re): {pat[:80]}")
     return out
+
 
 def write(rel, content, tag):
     p = ROOT / rel
@@ -35,218 +55,937 @@ def write(rel, content, tag):
     p.write_text(content, encoding="utf-8")
     log.append(tag)
 
-# ---------- 1. gradle: minSdk, ORT, ABI, ndk, no copyToAssets ----------
+
+# ---------- 1. DroidFishApp/build.gradle ----------
 p, t = load("DroidFishApp/build.gradle")
 o = t
 t = sub(t, "minSdkVersion 16", "minSdkVersion 21")
 if "ndkVersion" not in t:
-    t = sub(t, "compileSdkVersion 28", 'compileSdkVersion 28\n    ndkVersion "23.1.7779620"')
-t = resub(t, r'testInstrumentationRunner "androidx\.test\.runner\.AndroidJUnitRunner"',
-          'ndk { abiFilters \'arm64-v8a\' }\n        testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"')
+    t = sub(t, "compileSdkVersion 28",
+            'compileSdkVersion 28\n    ndkVersion "23.1.7779620"')
+if "abiFilters" not in t:
+    t = resub(t,
+              r'testInstrumentationRunner "androidx\.test\.runner\.AndroidJUnitRunner"',
+              "ndk { abiFilters 'arm64-v8a' }\n"
+              '        testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"')
 if "onnxruntime" not in t:
     t = sub(t, "implementation 'com.caverock:androidsvg-aar:1.4'",
-            "implementation 'com.caverock:androidsvg-aar:1.4'\n    implementation 'com.microsoft.onnxruntime:onnxruntime-android:1.16.3'")
+            "implementation 'com.caverock:androidsvg-aar:1.4'\n"
+            "    implementation 'com.microsoft.onnxruntime:onnxruntime-android:1.16.3'")
 if "aaptOptions" not in t:
     t = sub(t, "lintOptions {", "aaptOptions { noCompress 'onnx' }\n    lintOptions {")
-i = t.find("task copyToAssets")
+marker = "// Copy Stockfish executables to assets directory"
+i = t.find(marker)
+if i < 0:
+    i = t.find("task copyToAssets")
 if i >= 0:
     t = t[:i].rstrip() + "\n"
 save(p, o, t, "build.gradle")
 
 # ---------- 2. Android.mk / Application.mk ----------
-p, t = load("DroidFishApp/src/main/cpp/Android.mk")
-save(p, t, t.replace("include src/main/cpp/stockfish/Android.mk\n", ""), "Android.mk")
-p, t = load("DroidFishApp/src/main/cpp/Application.mk")
-save(p, t, sub(t, "APP_ABI := all", "APP_ABI := arm64-v8a"), "Application.mk")
+mk_path = ROOT / "DroidFishApp/src/main/cpp/Android.mk"
+if mk_path.is_file():
+    old_mk = mk_path.read_text(encoding="utf-8")
+    new_mk = re.sub(r'include\s+\S*stockfish/Android\.mk\s*\n?', '', old_mk)
+    save(mk_path, old_mk, new_mk, "Android.mk")
 
-# ---------- 3. UCIEngineBase: proMode + maia3 dispatch ----------
+app_mk_path = ROOT / "DroidFishApp/src/main/cpp/Application.mk"
+if app_mk_path.is_file():
+    old_amk = app_mk_path.read_text(encoding="utf-8")
+    new_amk = old_amk.replace("APP_ABI := all", "APP_ABI := arm64-v8a")
+    save(app_mk_path, old_amk, new_amk, "Application.mk")
+
+# ---------- 3. UCIEngineBase.java ----------
 p, t = load("DroidFishApp/src/main/java/org/petero/droidfish/engine/UCIEngineBase.java")
 o = t
-t = resub(t, r'if \("cuckoochess"\.equals\(engine\)\)\s*\n\s*return new CuckooChessEngine\(\);',
-          'if ("cuckoochess".equals(engine))\n            return new CuckooChessEngine();\n        else if ("maia3".equals(engine))\n            return new Maia3Engine();')
-t = resub(t, r'protected boolean editableOption\(String name\) \{.*?\n    \}',
-          '/** Pro mode: expose all UCI options (incl. UCI_*) in the options dialog. */\n'
-          '    public static boolean proMode = true;\n'
-          '\n'
-          '    private static final String[] MANAGED_OPTS = { "hash", "ponder", "multipv",\n'
-          '            "gaviotatbpath", "syzygypath" };\n'
-          '\n'
-          '    protected boolean editableOption(String name) {\n'
-          '        name = name.toLowerCase(Locale.US);\n'
-          '        if (java.util.Arrays.asList(MANAGED_OPTS).contains(name))\n'
-          '            return false;\n'
-          '        if (name.equals("uci_limitstrength") || name.equals("uci_elo"))\n'
-          '            return false;\n'
-          '        if (name.startsWith("uci_"))\n'
-          '            return proMode;\n'
-          '        return true;\n'
-          '    }', flags=re.DOTALL)
-save(p, o, t, "UCIEngineBase")
 
-# ---------- 4. ExternalEngine: command line args from <engine>.args ----------
+t = resub(
+    t,
+    r'public static UCIEngine getEngine\(String engine,\s*EngineOptions engineOptions, Report report\) \{.*?\n    \}',
+    'public static UCIEngine getEngine(String engine,\n'
+    '                                      EngineOptions engineOptions, Report report) {\n'
+    '        return getEngine(engine, engineOptions, "main", report);\n'
+    '    }\n'
+    '\n'
+    '    public static UCIEngine getEngine(String engine,\n'
+    '                                      EngineOptions engineOptions,\n'
+    '                                      String slot, Report report) {\n'
+    '        if ("cuckoochess".equals(engine) || "stockfish".equals(engine))\n'
+    '            return new CuckooChessEngine();\n'
+    '        else if ("maia3".equals(engine))\n'
+    '            return new Maia3Engine();\n'
+    '        else if (EngineUtil.isOpenExchangeEngine(engine))\n'
+    '            return new OpenExchangeEngine(engine, engineOptions.workDir, slot, report);\n'
+    '        else if (EngineUtil.isNetEngine(engine))\n'
+    '            return new NetworkEngine(engine, engineOptions, report);\n'
+    '        else\n'
+    '            return new ExternalEngine(engine, engineOptions.workDir, slot, report);\n'
+    '    }',
+    flags=re.DOTALL,
+)
+
+t = resub(
+    t,
+    r'protected boolean editableOption\(String name\) \{.*?\n    \}',
+    '/** Pro mode: expose extra UCI options (incl. UCI_ShowWDL etc.) & auto --show-hidden for Lc0. */\n'
+    '    public static boolean proMode = true;\n'
+    '\n'
+    '    private static final String[] MANAGED_OPTS = {\n'
+    '        "hash", "ponder", "multipv", "gaviotatbpath", "syzygypath",\n'
+    '        "configfile", "uci_limitstrength", "uci_elo", "uci_analysemode",\n'
+    '        "uci_chess960", "uci_engineabout"\n'
+    '    };\n'
+    '\n'
+    '    protected boolean editableOption(String name) {\n'
+    '        name = name.toLowerCase(Locale.US);\n'
+    '        if (Arrays.asList(MANAGED_OPTS).contains(name))\n'
+    '            return false;\n'
+    '        if (name.startsWith("uci_"))\n'
+    '            return proMode;\n'
+    '        return true;\n'
+    '    }',
+    flags=re.DOTALL,
+)
+
+t = sub(
+    t,
+    '                } catch (NumberFormatException ignore) {\n'
+    '                }',
+    '                } catch (NumberFormatException ignore) {\n'
+    '                    // Hidden Lc0 spin options may exceed 32-bit int; keep as string.\n'
+    '                    option = new UCIOptions.StringOption(name, defVal);\n'
+    '                }',
+)
+save(p, o, t, "UCIEngineBase.java")
+
+# ---------- 4. OpenExchangeEngine.java ----------
+p, t = load("DroidFishApp/src/main/java/org/petero/droidfish/engine/OpenExchangeEngine.java")
+o = t
+t = sub(
+    t,
+    '    public OpenExchangeEngine(String engine, String workDir, Report report) {\n'
+    '        super(engine, workDir, report);\n'
+    '    }',
+    '    public OpenExchangeEngine(String engine, String workDir, Report report) {\n'
+    '        super(engine, workDir, "main", report);\n'
+    '    }\n'
+    '\n'
+    '    public OpenExchangeEngine(String engine, String workDir, String slot, Report report) {\n'
+    '        super(engine, workDir, slot, report);\n'
+    '    }',
+)
+t = t.replace("        new File(internalSFPath()).delete();\n", "")
+save(p, o, t, "OpenExchangeEngine.java")
+
+# ---------- 5. ExternalEngine.java ----------
 p, t = load("DroidFishApp/src/main/java/org/petero/droidfish/engine/ExternalEngine.java")
 o = t
-t = sub(t, "ProcessBuilder pb = new ProcessBuilder(exePath);",
-        "java.util.List<String> cmd = new java.util.ArrayList<>(readArgs());\n"
-        "            cmd.add(0, exePath);\n"
-        "            storedArgsStamp = argsStamp();\n"
-        "            ProcessBuilder pb = new ProcessBuilder(cmd);")
-t = sub(t, "public boolean optionsOk(EngineOptions engineOptions) {",
-        "private long storedArgsStamp = -1;\n"
-        "\n"
-        "    /** Read engine command line arguments from <engine>.args, one per line. */\n"
-        "    private java.util.List<String> readArgs() {\n"
-        "        java.util.List<String> args = new java.util.ArrayList<>();\n"
-        "        File f = new File(engineFileName.getAbsolutePath() + \".args\");\n"
-        "        try (BufferedReader br = new BufferedReader(\n"
-        "                new InputStreamReader(new FileInputStream(f), \"UTF-8\"))) {\n"
-        "            String line;\n"
-        "            while ((line = br.readLine()) != null) {\n"
-        "                line = line.trim();\n"
-        "                if (!line.isEmpty() && !line.startsWith(\"#\"))\n"
-        "                    args.add(line);\n"
-        "            }\n"
-        "        } catch (IOException ignore) {\n"
-        "        }\n"
-        "        return args;\n"
-        "    }\n"
-        "\n"
-        "    private long argsStamp() {\n"
-        "        File f = new File(engineFileName.getAbsolutePath() + \".args\");\n"
-        "        return f.exists() ? f.length() * 31 + f.lastModified() : 0;\n"
-        "    }\n"
-        "\n"
-        "    @Override\n"
-        "    public boolean optionsOk(EngineOptions engineOptions) {")
-t = resub(t, r'if \(!optionsInitialized\)\s*\n\s*return true;\s*\n\s*if \(hashMB',
-          'if (!optionsInitialized)\n            return true;\n        if (argsStamp() != storedArgsStamp)\n            return false;\n        if (hashMB')
-save(p, o, t, "ExternalEngine args")
 
-# ---------- 5. DroidComputerPlayer: per-side search limits ----------
+t = sub(
+    t,
+    '    private File engineFileName;',
+    '    private File engineFileName;\n'
+    '    private final String slot;\n'
+    '    private boolean startedProMode = false;\n'
+    '    private final StringBuilder lastStderr = new StringBuilder();',
+)
+
+t = sub(
+    t,
+    '    public ExternalEngine(String engine, String workDir, Report report) {\n'
+    '        context = DroidFishApp.getContext();',
+    '    public ExternalEngine(String engine, String workDir, Report report) {\n'
+    '        this(engine, workDir, "main", report);\n'
+    '    }\n'
+    '\n'
+    '    public ExternalEngine(String engine, String workDir, String slot, Report report) {\n'
+    '        context = DroidFishApp.getContext();\n'
+    '        this.slot = (slot == null || slot.isEmpty()) ? "main" : slot;',
+)
+
+t = resub(
+    t,
+    r'    protected String internalSFPath\(\) \{.*?\n    \}\n\n',
+    '',
+    flags=re.DOTALL,
+)
+
+t = sub(
+    t,
+    '            File exeDir = new File(context.getFilesDir(), "engine");\n'
+    '            exeDir.mkdir();\n'
+    '            String exePath = copyFile(engineFileName, exeDir);\n'
+    '            chmod(exePath);\n'
+    '            cleanUpExeDir(exeDir, exePath);\n'
+    '            ProcessBuilder pb = new ProcessBuilder(exePath);',
+    '            File exeDir = new File(context.getFilesDir(), "engine/" + slot);\n'
+    '            exeDir.mkdirs();\n'
+    '            String exePath = copyFile(engineFileName, exeDir);\n'
+    '            chmod(exePath);\n'
+    '            cleanUpExeDir(exeDir, exePath);\n'
+    '\n'
+    '            synchronized (lastStderr) { lastStderr.setLength(0); }\n'
+    '            java.util.List<String> cmd = new java.util.ArrayList<>();\n'
+    '            cmd.add(exePath);\n'
+    '            startedProMode = UCIEngineBase.proMode;\n'
+    '            if (startedProMode && isLc0Name(engineFileName.getName()))\n'
+    '                cmd.add("--show-hidden");\n'
+    '            ProcessBuilder pb = new ProcessBuilder(cmd);',
+)
+
+t = sub(
+    t,
+    '                    if (!startedOk)\n'
+    '                        report.reportError(context.getString(R.string.failed_to_start_engine));\n'
+    '                    else {\n'
+    '                        report.reportError(context.getString(R.string.engine_terminated));\n'
+    '                    }',
+    '                    String tail;\n'
+    '                    synchronized (lastStderr) { tail = lastStderr.toString().trim(); }\n'
+    '                    String msg = context.getString(!startedOk\n'
+    '                            ? R.string.failed_to_start_engine\n'
+    '                            : R.string.engine_terminated);\n'
+    '                    if (!tail.isEmpty())\n'
+    '                        msg = msg + "\\n" + tail;\n'
+    '                    report.reportError(msg);',
+)
+
+t = resub(
+    t,
+    r'            // Start a thread to ignore stderr\s*\n\s*stdErrThread = new Thread\(.*?\n            \}\);\s*\n            stdErrThread\.start\(\);',
+    '            // Capture tail of stderr so bad options/errors are visible\n'
+    '            stdErrThread = new Thread(() -> {\n'
+    '                Process ep = engineProc;\n'
+    '                if (ep == null) return;\n'
+    '                try (BufferedReader br = new BufferedReader(\n'
+    '                        new InputStreamReader(ep.getErrorStream()))) {\n'
+    '                    String line;\n'
+    '                    while ((line = br.readLine()) != null) {\n'
+    '                        if (Thread.currentThread().isInterrupted()) return;\n'
+    '                        synchronized (lastStderr) {\n'
+    '                            if (lastStderr.length() > 1024)\n'
+    '                                lastStderr.delete(0, lastStderr.length() - 512);\n'
+    '                            lastStderr.append(line).append(\'\\n\');\n'
+    '                        }\n'
+    '                    }\n'
+    '                } catch (IOException ignore) {\n'
+    '                }\n'
+    '            });\n'
+    '            stdErrThread.start();',
+    flags=re.DOTALL,
+)
+
+t = sub(
+    t,
+    '    private boolean keepExeDirFile(File f) {\n'
+    '        return InternalStockFish.keepExeDirFile(f);\n'
+    '    }',
+    '    private boolean keepExeDirFile(File f) {\n'
+    '        return false;\n'
+    '    }\n'
+    '\n'
+    '    private static boolean isLc0Name(String name) {\n'
+    '        String s = name.toLowerCase(java.util.Locale.US);\n'
+    '        return s.contains("lc0") || s.contains("leela");\n'
+    '    }',
+)
+
+t = sub(
+    t,
+    '        if (!optionsInitialized)\n'
+    '            return true;\n'
+    '        if (hashMB != getHashMB(engineOptions))',
+    '        if (!optionsInitialized)\n'
+    '            return true;\n'
+    '        if (isLc0Name(engineFileName.getName()) && startedProMode != UCIEngineBase.proMode)\n'
+    '            return false;\n'
+    '        if (hashMB != getHashMB(engineOptions))',
+)
+
+t = resub(
+    t,
+    r'File to = new File\(exeDir, "engine\.exe"\);\s*\n\s*new File\(internalSFPath\(\)\)\.delete\(\);',
+    '// Preserve real filename so Lc0 pro-mode (*pro* in argv[0]) works.\n'
+    '        String safeName = from.getName().replaceAll("[^a-zA-Z0-9._-]", "_");\n'
+    '        if (safeName.isEmpty()) safeName = "engine.exe";\n'
+    '        File to = new File(exeDir, safeName);',
+)
+save(p, o, t, "ExternalEngine.java")
+
+# ---------- 6. DroidComputerPlayer.java ----------
 p, t = load("DroidFishApp/src/main/java/org/petero/droidfish/engine/DroidComputerPlayer.java")
 o = t
-t = sub(t, "private EngineState engineState = new EngineState();",
-        'private String whiteSearchLimit = "";\n'
-        '    private String blackSearchLimit = "";\n'
-        '    /** "nodes N", "depth N", "movetime N", or empty = clock. */\n'
-        '    public final void setSearchLimits(String white, String black) {\n'
-        '        whiteSearchLimit = white.trim();\n'
-        '        blackSearchLimit = black.trim();\n'
-        '    }\n'
-        '\n'
-        '    private EngineState engineState = new EngineState();')
-m = re.search(r"StringBuilder goStr = new StringBuilder\(96\);.*?"
-              r"uciEngine\.writeLineToEngine\(goStr\.toString\(\)\);", t, re.DOTALL)
-if not m:
-    sys.exit("NOT FOUND: go-block")
-new_go = (
- 'StringBuilder goStr = new StringBuilder(96);\n'
- 'boolean limitWtm = sr.currPos.whiteMove ^ (sr.ponderMove != null);\n'
- 'String searchLimit = limitWtm ? whiteSearchLimit : blackSearchLimit;\n'
- 'if (searchLimit.length() > 0) {\n'
- 'goStr.append("go ");\n'
- 'goStr.append(searchLimit);\n'
- '} else {\n'
- 'goStr.append(String.format(Locale.US, "go wtime %d btime %d", sr.wTime, sr.bTime));\n'
- 'if (sr.wInc > 0)\n'
- 'goStr.append(String.format(Locale.US, " winc %d", sr.wInc));\n'
- 'if (sr.bInc > 0)\n'
- 'goStr.append(String.format(Locale.US, " binc %d", sr.bInc));\n'
- 'if (sr.movesToGo > 0)\n'
- 'goStr.append(String.format(Locale.US, " movestogo %d", sr.movesToGo));\n'
- 'if (sr.ponderMove != null)\n'
- 'goStr.append(" ponder");\n'
- '}\n'
- 'if (sr.searchMoves != null) {\n'
- 'goStr.append(" searchmoves");\n'
- 'for (Move m : sr.searchMoves) {\n'
- "goStr.append(' ');\n"
- 'goStr.append(TextIO.moveToUCIString(m));\n'
- '}\n'
- '}\n'
- 'uciEngine.writeLineToEngine(goStr.toString());')
-t = t[:m.start()] + new_go + t[m.end():]
-save(p, o, t, "DroidComputerPlayer limits")
 
-# ---------- 6. DroidChessController: limits + per-side engine ----------
+t = sub(
+    t,
+    '    private EngineState engineState = new EngineState();',
+    '    private final String slot;\n'
+    '    private volatile String whiteSearchLimit = "";\n'
+    '    private volatile String blackSearchLimit = "";\n'
+    '    private volatile String extraSetOptions = "";\n'
+    '    private String appliedExtraSetOptions = "";\n'
+    '\n'
+    '    /** "nodes N", "depth N", "movetime N", or empty = clock. */\n'
+    '    public final void setSearchLimits(String white, String black) {\n'
+    '        whiteSearchLimit = white != null ? white.trim() : "";\n'
+    '        blackSearchLimit = black != null ? black.trim() : "";\n'
+    '    }\n'
+    '\n'
+    '    /** Extra UCI setoptions (Name=value or full "setoption ..."), separated by \\n or ; */\n'
+    '    public final void setExtraSetOptions(String opts) {\n'
+    '        extraSetOptions = opts != null ? opts : "";\n'
+    '    }\n'
+    '\n'
+    '    /** Send raw setoptions directly, bypassing options.contains() (Lc0 hidden options). */\n'
+    '    private void sendExtraSetOptions(UCIEngine uci) {\n'
+    '        if (uci == null) return;\n'
+    '        String raw = extraSetOptions;\n'
+    '        if (raw == null || raw.trim().isEmpty()) return;\n'
+    '        String norm = raw.replace("\\uFEFF", "").replace("\\r\\n", "\\n").replace(\'\\r\', \'\\n\').replace(\';\', \'\\n\');\n'
+    '        for (String line : norm.split("\\n")) {\n'
+    '            line = line.trim();\n'
+    '            if (line.isEmpty() || line.startsWith("#"))\n'
+    '                continue;\n'
+    '            if (line.toLowerCase(Locale.US).startsWith("setoption ")) {\n'
+    '                uci.writeLineToEngine(line);\n'
+    '            } else {\n'
+    '                int eq = line.indexOf(\'=\');\n'
+    '                if (eq > 0) {\n'
+    '                    String k = line.substring(0, eq).trim();\n'
+    '                    String v = line.substring(eq + 1).trim();\n'
+    '                    if (k.isEmpty() || k.equalsIgnoreCase("configfile"))\n'
+    '                        continue;\n'
+    '                    // Lc0 BoolOption::ValidateBoolString requires lowercase true/false\n'
+    '                    if (v.equalsIgnoreCase("true")) v = "true";\n'
+    '                    else if (v.equalsIgnoreCase("false")) v = "false";\n'
+    '                    // Lc0 StringOption does not treat "<empty>" specially; pass empty value.\n'
+    '                    uci.writeLineToEngine("setoption name " + k + " value " + v);\n'
+    '                }\n'
+    '            }\n'
+    '        }\n'
+    '    }\n'
+    '\n'
+    '    private EngineState engineState = new EngineState();',
+)
+
+t = sub(
+    t,
+    '    public DroidComputerPlayer(SearchListener listener) {\n'
+    '        this.listener = listener;\n'
+    '        book = DroidBook.getInstance();\n'
+    '    }',
+    '    public DroidComputerPlayer(SearchListener listener) {\n'
+    '        this(listener, "main");\n'
+    '    }\n'
+    '\n'
+    '    public DroidComputerPlayer(SearchListener listener, String slot) {\n'
+    '        this.listener = listener;\n'
+    '        this.slot = (slot == null || slot.isEmpty()) ? "main" : slot;\n'
+    '        book = DroidBook.getInstance();\n'
+    '    }',
+)
+
+t = sub(
+    t,
+    '        // Apply pending UCI option changes\n'
+    '        if (applyPendingOptions()) {\n'
+    '            uciEngine.writeLineToEngine("isready");\n'
+    '            engineState.setState(MainState.WAIT_READY);\n'
+    '            return;\n'
+    '        }',
+    '        // Apply pending UCI option changes\n'
+    '        boolean optsChanged = applyPendingOptions();\n'
+    '        if (!extraSetOptions.equals(appliedExtraSetOptions)) {\n'
+    '            appliedExtraSetOptions = extraSetOptions;\n'
+    '            sendExtraSetOptions(uciEngine);\n'
+    '            optsChanged = true;\n'
+    '        }\n'
+    '        if (optsChanged) {\n'
+    '            uciEngine.writeLineToEngine("isready");\n'
+    '            engineState.setState(MainState.WAIT_READY);\n'
+    '            return;\n'
+    '        }',
+)
+
+t = sub(
+    t,
+    '                uci.applyIniFile();\n'
+    '                uci.writeLineToEngine("ucinewgame");',
+    '                uci.applyIniFile();\n'
+    '                appliedExtraSetOptions = extraSetOptions;\n'
+    '                sendExtraSetOptions(uci);\n'
+    '                uci.writeLineToEngine("ucinewgame");',
+)
+
+t = sub(
+    t,
+    '        uciEngine = UCIEngineBase.getEngine(searchRequest.engine,\n'
+    '                                            engineOptions,\n'
+    '                errMsg -> {',
+    '        uciEngine = UCIEngineBase.getEngine(searchRequest.engine,\n'
+    '                                            engineOptions,\n'
+    '                                            slot,\n'
+    '                errMsg -> {',
+)
+
+m = re.search(
+    r'StringBuilder goStr = new StringBuilder\(96\);.*?'
+    r'uciEngine\.writeLineToEngine\(goStr\.toString\(\)\);',
+    t,
+    re.DOTALL,
+)
+if not m:
+    sys.exit("NOT FOUND: go-block in DroidComputerPlayer.java")
+new_go = (
+    'StringBuilder goStr = new StringBuilder(96);\n'
+    '            boolean limitWtm = sr.currPos.whiteMove ^ (sr.ponderMove != null);\n'
+    '            String searchLimit = limitWtm ? whiteSearchLimit : blackSearchLimit;\n'
+    '            if (searchLimit.length() > 0) {\n'
+    '                goStr.append("go ");\n'
+    '                goStr.append(searchLimit);\n'
+    '                if (sr.ponderMove != null)\n'
+    '                    goStr.append(" ponder");\n'
+    '            } else {\n'
+    '                goStr.append(String.format(Locale.US, "go wtime %d btime %d", sr.wTime, sr.bTime));\n'
+    '                if (sr.wInc > 0)\n'
+    '                    goStr.append(String.format(Locale.US, " winc %d", sr.wInc));\n'
+    '                if (sr.bInc > 0)\n'
+    '                    goStr.append(String.format(Locale.US, " binc %d", sr.bInc));\n'
+    '                if (sr.movesToGo > 0)\n'
+    '                    goStr.append(String.format(Locale.US, " movestogo %d", sr.movesToGo));\n'
+    '                if (sr.ponderMove != null)\n'
+    '                    goStr.append(" ponder");\n'
+    '            }\n'
+    '            if (sr.searchMoves != null) {\n'
+    '                goStr.append(" searchmoves");\n'
+    '                for (Move m : sr.searchMoves) {\n'
+    "                    goStr.append(' ');\n"
+    '                    goStr.append(TextIO.moveToUCIString(m));\n'
+    '                }\n'
+    '            }\n'
+    '            uciEngine.writeLineToEngine(goStr.toString());'
+)
+t = t[:m.start()] + new_go + t[m.end():]
+
+t = sub(
+    t,
+    '                } else if (is.equals("multipv")) {',
+    '                } else if (is.equals("string")) {\n'
+    '                    break;\n'
+    '                } else if (is.equals("multipv")) {',
+)
+t = sub(
+    t,
+    '                    if (tokens[i].equals("upperbound")) {',
+    '                    if (i < nTokens && tokens[i].equals("upperbound")) {',
+)
+t = sub(
+    t,
+    '                    } else if (tokens[i].equals("lowerbound")) {',
+    '                    } else if (i < nTokens && tokens[i].equals("lowerbound")) {',
+)
+save(p, o, t, "DroidComputerPlayer.java")
+
+# ---------- 7. DroidChessController.java (dual persistent engines) ----------
 p, t = load("DroidFishApp/src/main/java/org/petero/droidfish/gamelogic/DroidChessController.java")
 o = t
-t = sub(t, "private int numPV = 1;",
-        'private int numPV = 1;\n'
-        '    private String whiteSearchLimit = "";\n'
-        '    private String blackSearchLimit = "";\n'
-        '    private String engineBlack = "";')
-t = sub(t, "computerPlayer.setBookOptions(bookOptions);",
-        "computerPlayer.setBookOptions(bookOptions);\n            computerPlayer.setSearchLimits(whiteSearchLimit, blackSearchLimit);")
-t = sub(t, "public final synchronized void setMultiPVMode(int numPV) {",
-        'public final synchronized void setSearchLimits(String white, String black) {\n'
-        '        whiteSearchLimit = white;\n'
-        '        blackSearchLimit = black;\n'
-        '        if (computerPlayer != null)\n'
-        '            computerPlayer.setSearchLimits(white, black);\n'
-        '    }\n'
-        '\n'
-        '    /** Engine for black moves; empty = same as white engine. */\n'
-        '    public final synchronized void setEngineBlack(String engine) {\n'
-        '        if (!engine.equals(this.engineBlack)) {\n'
-        '            this.engineBlack = engine;\n'
-        '            restartSearch();\n'
-        '        }\n'
-        '    }\n'
-        '\n'
-        '    private String engineForSide(boolean whiteToMove) {\n'
-        '        if (engineBlack.isEmpty())\n'
-        '            return engine;\n'
-        '        return whiteToMove ? engine : engineBlack;\n'
-        '    }\n'
-        '\n'
-        '    public final synchronized void setMultiPVMode(int numPV) {')
-t = resub(t, r"game\.haveDrawOffer\(\), engine, numPV\);",
-          "game.haveDrawOffer(), engineForSide(game.currPos().whiteMove), numPV);")
-t = resub(t, r"gui\.ponderMode\(\), fPonderMove,\s*engine, getEloToUse\(\)\);",
-          "gui.ponderMode(), fPonderMove,\n            engineForSide(currPos.whiteMove ^ (fPonderMove != null)), getEloToUse());")
-save(p, o, t, "DroidChessController")
 
-# ---------- 7. DroidFish: defaults, maia3 in UI, proMode pref, engineBlack ----------
+t = sub(
+    t,
+    '    private DroidComputerPlayer computerPlayer = null;',
+    '    private DroidComputerPlayer computerPlayer = null;\n'
+    '    private DroidComputerPlayer computerPlayerBlack = null;',
+)
+
+t = sub(
+    t,
+    '    private String engine = "";\n'
+    '    private int numPV = 1;\n'
+    '\n'
+    '    private SearchListener listener;',
+    '    private String engine = "";\n'
+    '    private String engineBlack = "";\n'
+    '    private String whiteEngineName = "Computer";\n'
+    '    private String blackEngineName = "Computer";\n'
+    '    private String whiteSearchLimit = "";\n'
+    '    private String blackSearchLimit = "";\n'
+    '    private String extraSetOptions = "";\n'
+    '    private int numPV = 1;\n'
+    '\n'
+    '    private SearchListener listener;\n'
+    '    private SearchListener listenerBlack;',
+)
+
+t = sub(
+    t,
+    '        listener = new SearchListener();',
+    '        listener = new SearchListener(false);\n'
+    '        listenerBlack = new SearchListener(true);',
+)
+
+t = sub(
+    t,
+    '        if (computerPlayer == null) {\n'
+    '            computerPlayer = new DroidComputerPlayer(listener);\n'
+    '            computerPlayer.setBookOptions(bookOptions);\n'
+    '            computerPlayer.setEngineOptions(engineOptions);\n'
+    '        }\n'
+    '        computerPlayer.queueStartEngine(searchId, engine);\n'
+    '        searchId++;\n'
+    '        Game oldGame = game;\n'
+    '        game = new Game(gameTextListener, tcData);\n'
+    '        computerPlayer.uciNewGame();',
+    '        ensurePlayers();\n'
+    '        computerPlayer.queueStartEngine(searchId, engine);\n'
+    '        if (useDualEngines())\n'
+    '            computerPlayerBlack.queueStartEngine(searchId, engineBlack);\n'
+    '        else\n'
+    '            computerPlayerBlack.shutdownEngine();\n'
+    '        searchId++;\n'
+    '        Game oldGame = game;\n'
+    '        game = new Game(gameTextListener, tcData);\n'
+    '        computerPlayer.uciNewGame();\n'
+    '        computerPlayerBlack.uciNewGame();',
+)
+
+t = sub(
+    t,
+    '    public final synchronized void setBookOptions(BookOptions options) {\n'
+    '        if (!bookOptions.equals(options)) {\n'
+    '            bookOptions = options;\n'
+    '            if (computerPlayer != null) {\n'
+    '                computerPlayer.setBookOptions(bookOptions);\n'
+    '                updateBookHints();\n'
+    '            }\n'
+    '        }\n'
+    '    }',
+    '    private boolean isTwoComputers() {\n'
+    '        return gameMode != null && gameMode.getModeNr() == GameMode.TWO_COMPUTERS;\n'
+    '    }\n'
+    '\n'
+    '    private boolean useDualEngines() {\n'
+    '        return isTwoComputers() && !engineBlack.isEmpty();\n'
+    '    }\n'
+    '\n'
+    '    private void ensurePlayers() {\n'
+    '        if (computerPlayer == null) {\n'
+    '            computerPlayer = new DroidComputerPlayer(listener, "white");\n'
+    '            computerPlayer.setBookOptions(bookOptions);\n'
+    '            computerPlayer.setEngineOptions(new EngineOptions(engineOptions));\n'
+    '            computerPlayer.setSearchLimits(whiteSearchLimit, blackSearchLimit);\n'
+    '            computerPlayer.setExtraSetOptions(extraSetOptions);\n'
+    '        }\n'
+    '        if (computerPlayerBlack == null) {\n'
+    '            computerPlayerBlack = new DroidComputerPlayer(listenerBlack, "black");\n'
+    '            computerPlayerBlack.setBookOptions(bookOptions);\n'
+    '            computerPlayerBlack.setEngineOptions(new EngineOptions(engineOptions));\n'
+    '            computerPlayerBlack.setSearchLimits(whiteSearchLimit, blackSearchLimit);\n'
+    '            computerPlayerBlack.setExtraSetOptions(extraSetOptions);\n'
+    '        }\n'
+    '    }\n'
+    '\n'
+    '    public final synchronized void setSearchLimits(String white, String black) {\n'
+    '        whiteSearchLimit = white;\n'
+    '        blackSearchLimit = black;\n'
+    '        if (computerPlayer != null)\n'
+    '            computerPlayer.setSearchLimits(white, black);\n'
+    '        if (computerPlayerBlack != null)\n'
+    '            computerPlayerBlack.setSearchLimits(white, black);\n'
+    '    }\n'
+    '\n'
+    '    public final synchronized void setExtraSetOptions(String opts) {\n'
+    '        extraSetOptions = opts != null ? opts : "";\n'
+    '        if (computerPlayer != null)\n'
+    '            computerPlayer.setExtraSetOptions(extraSetOptions);\n'
+    '        if (computerPlayerBlack != null)\n'
+    '            computerPlayerBlack.setExtraSetOptions(extraSetOptions);\n'
+    '    }\n'
+    '\n'
+    '    /** Engine for black moves; empty = same as white engine. */\n'
+    '    public final synchronized void setEngineBlack(String engine) {\n'
+    '        if (!engine.equals(this.engineBlack)) {\n'
+    '            this.engineBlack = engine;\n'
+    '            if (computerPlayerBlack != null && !useDualEngines())\n'
+    '                computerPlayerBlack.shutdownEngine();\n'
+    '            restartSearch();\n'
+    '        }\n'
+    '    }\n'
+    '\n'
+    '    private String engineForSide(boolean whiteToMove) {\n'
+    '        if (engineBlack.isEmpty())\n'
+    '            return engine;\n'
+    '        if (gameMode != null && gameMode.analysisMode())\n'
+    '            return engine;\n'
+    '        return whiteToMove ? engine : engineBlack;\n'
+    '    }\n'
+    '\n'
+    '    public final synchronized void setBookOptions(BookOptions options) {\n'
+    '        if (!bookOptions.equals(options)) {\n'
+    '            bookOptions = options;\n'
+    '            if (computerPlayer != null) {\n'
+    '                computerPlayer.setBookOptions(bookOptions);\n'
+    '                if (computerPlayerBlack != null)\n'
+    '                    computerPlayerBlack.setBookOptions(bookOptions);\n'
+    '                updateBookHints();\n'
+    '            }\n'
+    '        }\n'
+    '    }',
+)
+
+t = sub(
+    t,
+    '            if (computerPlayer != null)\n'
+    '                computerPlayer.setEngineOptions(engineOptions);',
+    '            if (computerPlayer != null)\n'
+    '                computerPlayer.setEngineOptions(new EngineOptions(engineOptions));\n'
+    '            if (computerPlayerBlack != null)\n'
+    '                computerPlayerBlack.setEngineOptions(new EngineOptions(engineOptions));',
+)
+
+t = sub(
+    t,
+    '        abortSearch();\n'
+    '        computerPlayer.uciNewGame();\n'
+    '        updateComputeThreads();',
+    '        abortSearch();\n'
+    '        computerPlayer.uciNewGame();\n'
+    '        if (computerPlayerBlack != null)\n'
+    '            computerPlayerBlack.uciNewGame();\n'
+    '        updateComputeThreads();',
+)
+
+t = sub(
+    t,
+    '    public final synchronized boolean computerBusy() {\n'
+    '        return (computerPlayer != null) && computerPlayer.computerBusy();\n'
+    '    }',
+    '    public final synchronized boolean computerBusy() {\n'
+    '        return ((computerPlayer != null) && computerPlayer.computerBusy()) ||\n'
+    '               ((computerPlayerBlack != null) && computerPlayerBlack.computerBusy());\n'
+    '    }',
+)
+
+t = sub(
+    t,
+    '    public final synchronized void stopSearch() {\n'
+    '        if (!humansTurn() && (computerPlayer != null))\n'
+    '            computerPlayer.moveNow();\n'
+    '    }',
+    '    public final synchronized void stopSearch() {\n'
+    '        if (!humansTurn()) {\n'
+    '            if (useDualEngines() && game != null && !game.currPos().whiteMove) {\n'
+    '                if (computerPlayerBlack != null)\n'
+    '                    computerPlayerBlack.moveNow();\n'
+    '            } else if (computerPlayer != null) {\n'
+    '                computerPlayer.moveNow();\n'
+    '            }\n'
+    '        }\n'
+    '    }',
+)
+
+t = sub(
+    t,
+    '    public final synchronized void shutdownEngine() {\n'
+    '        gameMode = new GameMode(GameMode.TWO_PLAYERS);\n'
+    '        abortSearch();\n'
+    '        computerPlayer.shutdownEngine();\n'
+    '    }',
+    '    public final synchronized void shutdownEngine() {\n'
+    '        gameMode = new GameMode(GameMode.TWO_PLAYERS);\n'
+    '        abortSearch();\n'
+    '        if (computerPlayer != null)\n'
+    '            computerPlayer.shutdownEngine();\n'
+    '        if (computerPlayerBlack != null)\n'
+    '            computerPlayerBlack.shutdownEngine();\n'
+    '    }',
+)
+
+t = sub(
+    t,
+    '    private final class SearchListener implements org.petero.droidfish.gamelogic.SearchListener {',
+    '    private final class SearchListener implements org.petero.droidfish.gamelogic.SearchListener {\n'
+    '        private final boolean forBlack;\n'
+    '        SearchListener(boolean forBlack) { this.forBlack = forBlack; }',
+)
+
+t = sub(
+    t,
+    '        @Override\n'
+    '        public void notifyEngineName(String engineName) {\n'
+    '            gui.runOnUIThread(() -> {\n'
+    '                updatePlayerNames(engineName);\n'
+    '                gui.reportEngineName(engineName);\n'
+    '            });\n'
+    '        }',
+    '        @Override\n'
+    '        public void notifyEngineName(String engineName) {\n'
+    '            gui.runOnUIThread(() -> {\n'
+    '                updatePlayerNames(forBlack, engineName);\n'
+    '                gui.reportEngineName(engineName);\n'
+    '                gui.updateEngineTitle(getEloToUse());\n'
+    '            });\n'
+    '        }',
+)
+
+t = sub(
+    t,
+    '    private boolean abortSearch() {\n'
+    '        ponderMove = null;\n'
+    '        searchId++;\n'
+    '        if (computerPlayer == null)\n'
+    '            return false;\n'
+    '        if (computerPlayer.stopSearch()) {\n'
+    '            listener.clearSearchInfo(searchId);\n'
+    '            return true;\n'
+    '        }\n'
+    '        return false;\n'
+    '    }',
+    '    private boolean abortSearch() {\n'
+    '        ponderMove = null;\n'
+    '        searchId++;\n'
+    '        if (computerPlayer == null)\n'
+    '            return false;\n'
+    '        boolean stopped = computerPlayer.stopSearch();\n'
+    '        if (computerPlayerBlack != null)\n'
+    '            stopped |= computerPlayerBlack.stopSearch();\n'
+    '        if (stopped) {\n'
+    '            listener.clearSearchInfo(searchId);\n'
+    '            if (listenerBlack != null)\n'
+    '                listenerBlack.clearSearchInfo(searchId);\n'
+    '            return true;\n'
+    '        }\n'
+    '        return false;\n'
+    '    }',
+)
+
+t = resub(
+    t,
+    r'    private void updateComputeThreads\(\) \{.*?\n    \}\n\n    private synchronized void makeComputerMove',
+    '    private void updateComputeThreads() {\n'
+    '        ensurePlayers();\n'
+    '        boolean alive = game.tree.getGameState() == GameState.ALIVE;\n'
+    '        boolean analysis = gameMode.analysisMode() && alive;\n'
+    '        boolean computersTurn = !humansTurn() && alive;\n'
+    '        boolean dual = useDualEngines();\n'
+    '        boolean ponder = !dual && gui.ponderMode() && !analysis && !computersTurn && (ponderMove != null) && alive;\n'
+    '        if (!analysis && !(computersTurn || ponder)) {\n'
+    '            computerPlayer.stopSearch();\n'
+    '            computerPlayerBlack.stopSearch();\n'
+    '        }\n'
+    '        listener.clearSearchInfo(searchId);\n'
+    '        listenerBlack.clearSearchInfo(searchId);\n'
+    '        updateBookHints();\n'
+    '        boolean wtm = game.currPos().whiteMove;\n'
+    '        if (dual) {\n'
+    '            if (computersTurn) {\n'
+    '                DroidComputerPlayer mover = wtm ? computerPlayer : computerPlayerBlack;\n'
+    '                DroidComputerPlayer waiter = wtm ? computerPlayerBlack : computerPlayer;\n'
+    '                String moverEng = wtm ? engine : engineBlack;\n'
+    '                String waiterEng = wtm ? engineBlack : engine;\n'
+    '                if (!mover.sameSearchId(searchId)) {\n'
+    '                    EcoDb.Result ecoData = EcoDb.getInstance().getEco(game.tree);\n'
+    '                    (wtm ? listener : listenerBlack).notifyBookInfo(searchId, "", null, ecoData.getName(), ecoData.distToEcoTree);\n'
+    '                    final Pair<Position, ArrayList<Move>> ph = game.getUCIHistory();\n'
+    '                    Position currPos = new Position(game.currPos());\n'
+    '                    long now = System.currentTimeMillis();\n'
+    '                    int wTime = game.timeController.getRemainingTime(true, now);\n'
+    '                    int bTime = game.timeController.getRemainingTime(false, now);\n'
+    '                    int wInc = game.timeController.getIncrement(true);\n'
+    '                    int bInc = game.timeController.getIncrement(false);\n'
+    '                    int movesToGo = game.timeController.getMovesToTC(wtm);\n'
+    '                    SearchRequest sr = SearchRequest.searchRequest(\n'
+    '                            searchId, now, ph.first, ph.second, currPos,\n'
+    '                            game.haveDrawOffer(),\n'
+    '                            wTime, bTime, wInc, bInc, movesToGo,\n'
+    '                            false, null, moverEng, getEloToUse());\n'
+    '                    mover.queueSearchRequest(sr);\n'
+    '                }\n'
+    '                if (!waiter.computerLoaded())\n'
+    '                    waiter.queueStartEngine(searchId, waiterEng);\n'
+    '            }\n'
+    '            return;\n'
+    '        }\n'
+    '        if (computerPlayerBlack != null)\n'
+    '            computerPlayerBlack.shutdownEngine();\n'
+    '        if (!computerPlayer.sameSearchId(searchId)) {\n'
+    '            if (analysis) {\n'
+    '                Pair<Position, ArrayList<Move>> ph = game.getUCIHistory();\n'
+    '                SearchRequest sr = SearchRequest.analyzeRequest(\n'
+    '                        searchId, ph.first, ph.second,\n'
+    '                        new Position(game.currPos()),\n'
+    '                        game.haveDrawOffer(), engine, numPV);\n'
+    '                computerPlayer.queueAnalyzeRequest(sr);\n'
+    '            } else if (computersTurn || ponder) {\n'
+    '                listener.clearSearchInfo(searchId);\n'
+    '                EcoDb.Result ecoData = EcoDb.getInstance().getEco(game.tree);\n'
+    '                String eco = ecoData.getName();\n'
+    '                listener.notifyBookInfo(searchId, "", null, eco, ecoData.distToEcoTree);\n'
+    '                final Pair<Position, ArrayList<Move>> ph = game.getUCIHistory();\n'
+    '                Position currPos = new Position(game.currPos());\n'
+    '                long now = System.currentTimeMillis();\n'
+    '                if (ponder)\n'
+    '                    game.timeController.advanceMove(1);\n'
+    '                int wTime = game.timeController.getRemainingTime(true, now);\n'
+    '                int bTime = game.timeController.getRemainingTime(false, now);\n'
+    '                int wInc = game.timeController.getIncrement(true);\n'
+    '                int bInc = game.timeController.getIncrement(false);\n'
+    '                int movesToGo = game.timeController.getMovesToTC(wtm ^ ponder);\n'
+    '                if (ponder)\n'
+    '                    game.timeController.advanceMove(-1);\n'
+    '                final Move fPonderMove = ponder ? ponderMove : null;\n'
+    '                SearchRequest sr = SearchRequest.searchRequest(\n'
+    '                        searchId, now, ph.first, ph.second, currPos,\n'
+    '                        game.haveDrawOffer(),\n'
+    '                        wTime, bTime, wInc, bInc, movesToGo,\n'
+    '                        gui.ponderMode(), fPonderMove,\n'
+    '                        engineForSide(wtm ^ (fPonderMove != null)), getEloToUse());\n'
+    '                computerPlayer.queueSearchRequest(sr);\n'
+    '            } else {\n'
+    '                computerPlayer.queueStartEngine(searchId, engine);\n'
+    '            }\n'
+    '        }\n'
+    '    }\n\n    private synchronized void makeComputerMove',
+    flags=re.DOTALL,
+)
+
+t = resub(
+    t,
+    r'    private synchronized void updatePlayerNames\(String engineName\) \{.*?\n    \}',
+    '    private synchronized void updatePlayerNames(boolean forBlack, String engineName) {\n'
+    '        if (forBlack) blackEngineName = engineName;\n'
+    '        else whiteEngineName = engineName;\n'
+    '        if (game != null) {\n'
+    '            int elo = getEloToUse();\n'
+    '            String wEng = whiteEngineName;\n'
+    '            String bEng = useDualEngines() ? blackEngineName : whiteEngineName;\n'
+    '            if (elo != Integer.MAX_VALUE) {\n'
+    '                wEng += String.format(Locale.US, " (%d)", elo);\n'
+    '                bEng += String.format(Locale.US, " (%d)", elo);\n'
+    '            }\n'
+    '            String white = gameMode.playerWhite() ? game.tree.white : wEng;\n'
+    '            String black = gameMode.playerBlack() ? game.tree.black : bEng;\n'
+    '            game.tree.setPlayerNames(white, black);\n'
+    '            updateMoveList();\n'
+    '        }\n'
+    '    }',
+    flags=re.DOTALL,
+)
+
+t = sub(
+    t,
+    '            SearchType st = SearchType.NONE;\n'
+    '            if (computerPlayer != null)\n'
+    '                st = computerPlayer.getSearchType();',
+    '            SearchType st = SearchType.NONE;\n'
+    '            if (useDualEngines()) {\n'
+    '                if (computerPlayer != null)\n'
+    '                    st = computerPlayer.getSearchType();\n'
+    '                if (st == SearchType.NONE && computerPlayerBlack != null)\n'
+    '                    st = computerPlayerBlack.getSearchType();\n'
+    '            } else if (computerPlayer != null) {\n'
+    '                st = computerPlayer.getSearchType();\n'
+    '            }',
+)
+save(p, o, t, "DroidChessController.java")
+
+# ---------- 8. DroidFish.java ----------
 p, t = load("DroidFishApp/src/main/java/org/petero/droidfish/DroidFish.java")
 o = t
+
 t = t.replace('getString("engine", "stockfish")', 'getString("engine", "cuckoochess")')
 t = t.replace('engine = "stockfish";', 'engine = "cuckoochess";')
 t = resub(t, r'[ \t]*ids\.add\("stockfish"\);[^\n]*\n', "")
 t = resub(t, r'"stockfish"\.equals\(name\)\s*\|\|\s*', "")
-t = resub(t, r'if \(!"stockfish"\.equals\(engine\) && !"cuckoochess"\.equals\(engine\)\s*\n\s*engine = "(?:stockfish|cuckoochess)";',
-          'if (!"maia3".equals(engine) && !"cuckoochess".equals(engine))\n                engine = "cuckoochess";')
-t = sub(t, 'ids.add("cuckoochess"); items.add(getString(R.string.cuckoochess_engine));',
-        'ids.add("cuckoochess"); items.add(getString(R.string.cuckoochess_engine));\n        ids.add("maia3"); items.add("Maia3 (NN)");')
-t = resub(t, r'eName = getString\("cuckoochess"\.equals\(engine\) \?[\s\S]*?R\.string\.stockfish_engine\);',
-          'if ("maia3".equals(engine)) {\n            eName = "Maia3";\n        } else {\n            eName = getString("cuckoochess".equals(engine) ?\n                    R.string.cuckoochess_engine :\n                    R.string.stockfish_engine);\n        }')
-t = sub(t, "ctrl.setMultiPVMode(numPV);",
-        "ctrl.setMultiPVMode(numPV);\n"
-        "        org.petero.droidfish.engine.UCIEngineBase.proMode =\n"
-        "                settings.getBoolean(\"proEngineOptions\", true);\n"
-        '        ctrl.setSearchLimits(settings.getString("whiteSearchLimit", ""),\n'
-        '                settings.getString("blackSearchLimit", ""));\n'
-        '        setEngineBlackFromPrefs();')
-t = sub(t, "private void setEngineTitle(String engine, int elo) {",
-        'private void setEngineBlackFromPrefs() {\n'
-        '        String eb = settings.getString("engineBlack", "");\n'
-        '        if (!storageAvailable())\n'
-        '            eb = "";\n'
-        '        else if (!eb.isEmpty() && !eb.contains("/"))\n'
-        '            eb = Environment.getExternalStorageDirectory() + File.separator + engineDir + File.separator + eb;\n'
-        '        ctrl.setEngineBlack(eb);\n'
-        '    }\n'
-        '\n'
-        '    private void setEngineTitle(String engine, int elo) {')
-save(p, o, t, "DroidFish")
+t = resub(
+    t,
+    r'if \(!"stockfish"\.equals\(engine\) && !"cuckoochess"\.equals\(engine\)\)\s*\n\s*engine = "(?:stockfish|cuckoochess)";',
+    'if (!"maia3".equals(engine) && !"cuckoochess".equals(engine))\n'
+    '                engine = "cuckoochess";',
+)
+t = sub(
+    t,
+    'ids.add("cuckoochess"); items.add(getString(R.string.cuckoochess_engine));',
+    'ids.add("cuckoochess"); items.add(getString(R.string.cuckoochess_engine));\n'
+    '        ids.add("maia3"); items.add("Maia3 (NN)");',
+)
 
-# ---------- 8. preferences.xml ----------
+t = sub(
+    t,
+    'ctrl.setMultiPVMode(numPV);',
+    'ctrl.setMultiPVMode(numPV);\n'
+    '        org.petero.droidfish.engine.UCIEngineBase.proMode =\n'
+    '                settings.getBoolean("proEngineOptions", true);\n'
+    '        ctrl.setSearchLimits(settings.getString("whiteSearchLimit", ""),\n'
+    '                settings.getString("blackSearchLimit", ""));\n'
+    '        ctrl.setExtraSetOptions(settings.getString("extraSetOptions", ""));\n'
+    '        setEngineBlackFromPrefs();',
+)
+
+t = sub(
+    t,
+    '    private void setEngineTitle(String engine, int elo) {',
+    '    private void setEngineBlackFromPrefs() {\n'
+    '        String eb = settings.getString("engineBlack", "").trim();\n'
+    '        if (!storageAvailable() && !"maia3".equals(eb) && !"cuckoochess".equals(eb))\n'
+    '            eb = "";\n'
+    '        else if (!eb.isEmpty() && !eb.contains("/")\n'
+    '                && !"maia3".equals(eb) && !"cuckoochess".equals(eb))\n'
+    '            eb = Environment.getExternalStorageDirectory() + File.separator + engineDir + File.separator + eb;\n'
+    '        ctrl.setEngineBlack(eb);\n'
+    '    }\n'
+    '\n'
+    '    private String shortEngineLabel(String engine) {\n'
+    '        if ("maia3".equals(engine)) return "Maia3";\n'
+    '        if ("cuckoochess".equals(engine)) return getString(R.string.cuckoochess_engine);\n'
+    '        if (EngineUtil.isOpenExchangeEngine(engine)) {\n'
+    '            String fn = new File(engine).getName();\n'
+    '            for (ChessEngine ce : new ChessEngineResolver(this).resolveEngines())\n'
+    '                if (EngineUtil.openExchangeFileName(ce).equals(fn))\n'
+    '                    return ce.getName();\n'
+    '        }\n'
+    '        int idx = engine.lastIndexOf(\'/\');\n'
+    '        return idx >= 0 ? engine.substring(idx + 1) : engine;\n'
+    '    }\n'
+    '\n'
+    '    private void setEngineTitle(String engine, int elo) {',
+)
+
+t = resub(
+    t,
+    r'eName = getString\("cuckoochess"\.equals\(engine\) \?[\s\S]*?R\.string\.stockfish_engine\);',
+    'eName = shortEngineLabel(engine);',
+)
+
+t = sub(
+    t,
+    '        if (ctrl != null && !ctrl.analysisMode())\n'
+    '            if (elo != Integer.MAX_VALUE)\n'
+    '                eName = String.format(Locale.US, "%s: %d", eName, elo);',
+    '        if (ctrl != null && ctrl.getGameMode().getModeNr() == GameMode.TWO_COMPUTERS) {\n'
+    '            String eb = settings.getString("engineBlack", "").trim();\n'
+    '            if (!eb.isEmpty())\n'
+    '                eName = eName + " vs " + shortEngineLabel(eb);\n'
+    '        }\n'
+    '        if (ctrl != null && !ctrl.analysisMode())\n'
+    '            if (elo != Integer.MAX_VALUE)\n'
+    '                eName = String.format(Locale.US, "%s: %d", eName, elo);',
+)
+save(p, o, t, "DroidFish.java")
+
+# ---------- 9. preferences.xml ----------
 p, t = load("DroidFishApp/src/main/res/xml/preferences.xml")
-o = t
-frag = ('    <CheckBoxPreference android:key="proEngineOptions"\n'
-        '        android:title="Pro engine options"\n'
-        '        android:summary="Show all UCI options (incl. UCI_*) in engine options dialog"\n'
+if 'android:key="proEngineOptions"' not in t:
+    o = t
+    frag = (
+        '    <CheckBoxPreference android:key="proEngineOptions"\n'
+        '        android:title="Pro engine options (Lc0 --show-hidden)"\n'
+        '        android:summary="Show all UCI options (incl. UCI_ShowWDL) and pass --show-hidden to Lc0/Leela"\n'
         '        android:defaultValue="true" />\n'
+        '    <EditTextPreference android:key="extraSetOptions"\n'
+        '        android:title="Extra UCI setoptions"\n'
+        '        android:summary="Name=value or full setoption line, separated by newline or ; (no ConfigFile)"\n'
+        '        android:inputType="textMultiLine"\n'
+        '        android:defaultValue="" />\n'
         '    <EditTextPreference android:key="whiteSearchLimit"\n'
         '        android:title="White search limit"\n'
         '        android:summary="nodes 1000000 / depth 20 / movetime 5000 / empty = clock"\n'
@@ -257,15 +996,16 @@ frag = ('    <CheckBoxPreference android:key="proEngineOptions"\n'
         '        android:defaultValue="" />\n'
         '    <EditTextPreference android:key="engineBlack"\n'
         '        android:title="Black engine (empty = same as white)"\n'
-        '        android:summary="File name in DroidFish/uci or full path"\n'
-        '        android:defaultValue="" />\n')
-i = t.rfind("</PreferenceScreen>")
-if i < 0:
-    sys.exit("NOT FOUND: </PreferenceScreen>")
-t = t[:i] + frag + t[i:]
-save(p, o, t, "preferences.xml")
+        '        android:summary="maia3, cuckoochess, file name in DroidFish/uci, or full path"\n'
+        '        android:defaultValue="" />\n'
+    )
+    i = t.rfind("</PreferenceScreen>")
+    if i < 0:
+        sys.exit("NOT FOUND: </PreferenceScreen>")
+    t = t[:i] + frag + t[i:]
+    save(p, o, t, "preferences.xml")
 
-# ---------- 9. Maia3Engine.java ----------
+# ---------- 10. Maia3Engine.java (fixed) ----------
 JAVA = r'''package org.petero.droidfish.engine;
 
 import ai.onnxruntime.OnnxTensor;
@@ -282,6 +1022,7 @@ import java.io.OutputStream;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.Locale;
 import java.util.Random;
 
@@ -293,6 +1034,7 @@ import org.petero.droidfish.gamelogic.MoveGen;
 import org.petero.droidfish.gamelogic.Piece;
 import org.petero.droidfish.gamelogic.Position;
 import org.petero.droidfish.gamelogic.TextIO;
+import org.petero.droidfish.gamelogic.UndoInfo;
 
 /** Maia-3 chess engine running in-process through ONNX Runtime. */
 public class Maia3Engine extends UCIEngineBase {
@@ -307,7 +1049,7 @@ public class Maia3Engine extends UCIEngineBase {
 
     private OrtEnvironment env;
     private OrtSession session;
-    private long sessionStamp = -1;
+    private String sessionStamp = "";
 
     private int threads = 2;
     private float temperature = 1.0f;
@@ -439,12 +1181,12 @@ public class Maia3Engine extends UCIEngineBase {
         if (v.equals("<empty>"))
             v = "";
         try {
-            if (n.equals("threads")) threads = Integer.parseInt(v);
+            if (n.equals("threads")) threads = Math.max(1, Math.min(8, Integer.parseInt(v)));
             else if (n.equals("temperature")) temperature = Float.parseFloat(v);
             else if (n.equals("topp")) topP = Float.parseFloat(v);
             else if (n.equals("selfelo")) selfElo = Integer.parseInt(v);
             else if (n.equals("oppoelo")) oppoElo = Integer.parseInt(v);
-            else if (n.equals("uci_limitstrength")) limitStrength = v.equals("true");
+            else if (n.equals("uci_limitstrength")) limitStrength = v.equalsIgnoreCase("true");
             else if (n.equals("uci_elo")) uciElo = Integer.parseInt(v);
             else if (n.equals("multipv")) multiPV = Math.max(1, Math.min(20, Integer.parseInt(v)));
             else if (n.equals("weightsfile")) weightsFile = v;
@@ -478,7 +1220,7 @@ public class Maia3Engine extends UCIEngineBase {
     private void cmdGo(String[] tokens) {
         boolean infinite = Arrays.asList(tokens).contains("infinite");
         ArrayList<Move> searchMoves = null;
-        for (int i = 0; i < tokens.length; i++)
+        for (int i = 0; i < tokens.length; i++) {
             if (tokens[i].equals("searchmoves")) {
                 searchMoves = new ArrayList<>();
                 for (int j = i + 1; j < tokens.length; j++) {
@@ -488,6 +1230,7 @@ public class Maia3Engine extends UCIEngineBase {
                 }
                 break;
             }
+        }
         ensureSession();
         if (session == null) {
             engineToGui.printLine("bestmove 0000");
@@ -504,7 +1247,7 @@ public class Maia3Engine extends UCIEngineBase {
             Move m = TextIO.UCIstringToMove(ms);
             if (m == null || !TextIO.isValid(pos, m))
                 break;
-            pos.makeMove(m, new org.petero.droidfish.gamelogic.UndoInfo());
+            pos.makeMove(m, new UndoInfo());
         }
         ArrayList<Move> legal = new MoveGen().legalMoves(pos);
         if (searchMoves != null) {
@@ -526,13 +1269,13 @@ public class Maia3Engine extends UCIEngineBase {
                 ok[moveIndex(pos, m)] = true;
             int chosen = sample(logits, ok);
             Move best = moveFromIndex(pos, chosen, legal);
-            ArrayList<Move> cands = topCandidates(logits, ok, legal,
+            ArrayList<Move> cands = topCandidates(pos, logits, legal,
                     Math.min(multiPV, legal.size()));
             int[] wdls = runValueBatch(pos, frames, cands);
             for (int r = 0; r < cands.size(); r++) {
                 int win = wdls[r * 3], draw = wdls[r * 3 + 1], loss = wdls[r * 3 + 2];
-                engineToGui.printLine("info depth 1 multipv %d score cp %d pv %s",
-                        r + 1, cpFromWdl(win, draw, loss),
+                engineToGui.printLine("info depth 1 multipv %d score cp %d wdl %d %d %d pv %s",
+                        r + 1, cpFromWdl(win, draw, loss), win, draw, loss,
                         TextIO.moveToUCIString(cands.get(r)));
             }
             String bm = TextIO.moveToUCIString(best);
@@ -567,7 +1310,7 @@ public class Maia3Engine extends UCIEngineBase {
             Move m = TextIO.UCIstringToMove(ms);
             if (m == null || !TextIO.isValid(p, m))
                 break;
-            p.makeMove(m, new org.petero.droidfish.gamelogic.UndoInfo());
+            p.makeMove(m, new UndoInfo());
             frames.add(tokenize(p));
             while (frames.size() > HISTORY)
                 frames.pollFirst();
@@ -601,14 +1344,9 @@ public class Maia3Engine extends UCIEngineBase {
         return t;
     }
 
-    private static float[][][] tokensTensor(ArrayDeque<float[]> framesIn, int batchExtra,
-            ArrayList<ArrayDeque<float[]>> batchFrames) {
-        int batch = 1 + batchExtra;
+    private static float[][][] tokensTensorBatch(ArrayList<ArrayDeque<float[]>> list) {
+        int batch = list.size();
         float[][][] x = new float[batch][64][TDIM];
-        ArrayList<ArrayDeque<float[]>> list = new ArrayList<>();
-        list.add(framesIn);
-        if (batchFrames != null)
-            list.addAll(batchFrames);
         for (int b = 0; b < batch; b++) {
             ArrayDeque<float[]> fr = list.get(b);
             float[][] padded = new float[HISTORY][];
@@ -627,18 +1365,20 @@ public class Maia3Engine extends UCIEngineBase {
     }
 
     private float[] runPolicy(ArrayDeque<float[]> frames) throws Exception {
-        float[][][] x = tokensTensor(frames, 0, null);
+        ArrayList<ArrayDeque<float[]>> one = new ArrayList<>(1);
+        one.add(frames);
+        float[][][] x = tokensTensorBatch(one);
         long[] se = { effSelfElo() };
         long[] oe = { effOppoElo() };
         try (OnnxTensor tX = OnnxTensor.createTensor(env, x);
              OnnxTensor tS = OnnxTensor.createTensor(env, se);
              OnnxTensor tO = OnnxTensor.createTensor(env, oe)) {
-            java.util.HashMap<String, OnnxTensor> in = new java.util.HashMap<>();
+            HashMap<String, OnnxTensor> in = new HashMap<>();
             in.put("tokens", tX);
             in.put("self_elos", tS);
             in.put("oppo_elos", tO);
             try (OrtSession.Result res = session.run(in)) {
-                return ((float[][][]) res.get(0).getValue())[0];
+                return ((float[][]) res.get(0).getValue())[0];
             }
         }
     }
@@ -650,17 +1390,17 @@ public class Maia3Engine extends UCIEngineBase {
         int[] out = new int[k * 3];
         if (k == 0)
             return out;
-        ArrayList<ArrayDeque<float[]>> batch = new ArrayList<>();
+        ArrayList<ArrayDeque<float[]>> batch = new ArrayList<>(k);
         for (Move m : cands) {
             Position p2 = new Position(pos);
-            p2.makeMove(m, new org.petero.droidfish.gamelogic.UndoInfo());
+            p2.makeMove(m, new UndoInfo());
             ArrayDeque<float[]> fr = new ArrayDeque<>(frames);
             while (fr.size() >= HISTORY)
                 fr.pollFirst();
             fr.add(tokenize(p2));
             batch.add(fr);
         }
-        float[][][] x = tokensTensor(frames, k, batch);
+        float[][][] x = tokensTensorBatch(batch);
         long[] se = new long[k];
         long[] oe = new long[k];
         for (int i = 0; i < k; i++) {
@@ -670,12 +1410,12 @@ public class Maia3Engine extends UCIEngineBase {
         try (OnnxTensor tX = OnnxTensor.createTensor(env, x);
              OnnxTensor tS = OnnxTensor.createTensor(env, se);
              OnnxTensor tO = OnnxTensor.createTensor(env, oe)) {
-            java.util.HashMap<String, OnnxTensor> in = new java.util.HashMap<>();
+            HashMap<String, OnnxTensor> in = new HashMap<>();
             in.put("tokens", tX);
             in.put("self_elos", tS);
             in.put("oppo_elos", tO);
             try (OrtSession.Result res = session.run(in)) {
-                float[][][] v = (float[][][]) res.get(1).getValue();
+                float[][] v = (float[][]) res.get(1).getValue();
                 for (int i = 0; i < k; i++) {
                     float[] sm = softmax3(v[i]);
                     // sm = [loss, draw, win] of side to move (opponent).
@@ -704,50 +1444,60 @@ public class Maia3Engine extends UCIEngineBase {
     }
 
     private int sample(float[] logits, boolean[] ok) {
+        int bestIdx = -1;
         float max = Float.NEGATIVE_INFINITY;
-        for (int i = 0; i < VOCAB; i++)
-            if (ok[i] && logits[i] > max)
+        for (int i = 0; i < VOCAB; i++) {
+            if (ok[i] && logits[i] > max) {
                 max = logits[i];
-        double sum = 0;
+                bestIdx = i;
+            }
+        }
+        if (temperature <= 0f || bestIdx < 0)
+            return Math.max(0, bestIdx);
+
+        double sum = 0.0;
         double[] pr = new double[VOCAB];
-        for (int i = 0; i < VOCAB; i++)
+        for (int i = 0; i < VOCAB; i++) {
             if (ok[i]) {
-                pr[i] = Math.exp((logits[i] - max) / Math.max(1e-6, temperature));
+                pr[i] = Math.exp((logits[i] - max) / temperature);
                 sum += pr[i];
             }
+        }
         for (int i = 0; i < VOCAB; i++)
             pr[i] /= sum;
-        if (topP < 1.0) {
+
+        if (topP < 1.0f) {
             Integer[] idx = new Integer[VOCAB];
             for (int i = 0; i < VOCAB; i++) idx[i] = i;
             Arrays.sort(idx, (a, b) -> Double.compare(pr[b], pr[a]));
-            double cum = 0;
-            double keep = 0;
+            boolean[] inTopP = new boolean[VOCAB];
+            double cum = 0.0;
+            double keep = 0.0;
             for (int i : idx) {
                 if (!ok[i]) continue;
+                inTopP[i] = true;
                 cum += pr[i];
                 keep += pr[i];
                 if (cum >= topP) break;
             }
             for (int i = 0; i < VOCAB; i++)
-                pr[i] = pr[i] / keep;
+                pr[i] = (inTopP[i] && keep > 0.0) ? (pr[i] / keep) : 0.0;
         }
+
         double r = rnd.nextDouble();
-        double acc = 0;
+        double acc = 0.0;
         for (int i = 0; i < VOCAB; i++) {
+            if (pr[i] <= 0.0) continue;
             acc += pr[i];
             if (r <= acc)
                 return i;
         }
-        for (int i = VOCAB - 1; i >= 0; i--)
-            if (ok[i])
-                return i;
-        return 0;
+        return bestIdx;
     }
 
-    private ArrayList<Move> topCandidates(float[] logits, boolean[] ok,
+    private ArrayList<Move> topCandidates(Position pos, float[] logits,
             ArrayList<Move> legal, int k) {
-        ArrayList<Move> ret = new ArrayList<>();
+        ArrayList<Move> ret = new ArrayList<>(k);
         boolean[] used = new boolean[legal.size()];
         for (int n = 0; n < k; n++) {
             int bestJ = -1;
@@ -755,7 +1505,7 @@ public class Maia3Engine extends UCIEngineBase {
             for (int j = 0; j < legal.size(); j++) {
                 if (used[j])
                     continue;
-                float v = logits[moveIndex2(legal.get(j))];
+                float v = logits[moveIndex(pos, legal.get(j))];
                 if (v > bestV) {
                     bestV = v;
                     bestJ = j;
@@ -767,11 +1517,6 @@ public class Maia3Engine extends UCIEngineBase {
             ret.add(legal.get(bestJ));
         }
         return ret;
-    }
-
-    private int lastPosWhiteMove = -1;
-    private int moveIndex2(Move m) {
-        return m.from * 64 + m.to; // placeholder, replaced below
     }
 
     /** Index in Maia move vocabulary for a move in a position (perspective applied). */
@@ -827,20 +1572,26 @@ public class Maia3Engine extends UCIEngineBase {
 
     // ---------------- session management ----------------
 
+    private String computeStamp(String path) {
+        File f = new File(path);
+        return threads + ":" + path + ":" + f.length() + ":" + f.lastModified();
+    }
+
     private void ensureSession() {
-        long stamp = threads * 31L + weightsFile.hashCode();
-        if (session != null && stamp == sessionStamp)
-            return;
-        closeSession();
         try {
             String path = weightsFile;
             if (path.isEmpty() || !new File(path).isFile())
                 path = copyAssetModel();
             if (path == null) {
                 engineToGui.printLine("info string Maia3: no model available");
+                closeSession();
                 return;
             }
-            env = OrtEnvironment.getEnvironment();
+            String stamp = computeStamp(path);
+            if (session != null && stamp.equals(sessionStamp))
+                return;
+            closeSession();
+            env = OrtEnvironment.getEnvironment(); // process-global singleton; never close() it
             OrtSession.SessionOptions so = new OrtSession.SessionOptions();
             so.setIntraOpNumThreads(threads);
             session = env.createSession(path, so);
@@ -848,6 +1599,7 @@ public class Maia3Engine extends UCIEngineBase {
         } catch (Exception e) {
             engineToGui.printLine("info string Maia3 session error: " + e.getMessage());
             session = null;
+            sessionStamp = "";
         }
     }
 
@@ -877,21 +1629,20 @@ public class Maia3Engine extends UCIEngineBase {
         try {
             if (session != null)
                 session.close();
-            if (env != null)
-                env.close();
         } catch (Exception ignore) {
         }
         session = null;
-        env = null;
-        sessionStamp = -1;
+        sessionStamp = "";
     }
 }
 '''
 write("DroidFishApp/src/main/java/org/petero/droidfish/engine/Maia3Engine.java",
       JAVA, "Maia3Engine.java")
 
-# ---------- 10. ONNX export script ----------
+# ---------- 11. tools/export_onnx.py (tests B=1 and B=3) ----------
 EXPORT = r'''import argparse
+import numpy as np
+import onnxruntime as ort
 import torch
 import torch.nn.functional as F
 from maia3.models import MHA
@@ -902,7 +1653,7 @@ from maia3.uci import load_model
 
 def manual_mha(self, query, key=None, value=None, need_weights=False,
                attn_mask=None, **kw):
-    """Export-friendly MHA; also fixes the B>1 GAB bias bug."""
+    """Export-friendly MHA supporting dynamic batch sizes."""
     mha = self.mha
     B, T, D = query.shape
     H, hd = mha.num_heads, D // mha.num_heads
@@ -930,31 +1681,42 @@ apply_model_config(cfg, spec)
 cfg.checkpoint_path = resolve_checkpoint_path(spec)
 model = load_model(cfg).eval()
 
-tok = torch.zeros(1, 64, 12 * cfg.history + 1)
-elo = torch.full((1,), 1500, dtype=torch.long)
+torch.manual_seed(0)
+tok1 = torch.randn(1, 64, 12 * cfg.history + 1)
+elo1 = torch.full((1,), 1500, dtype=torch.long)
+tok3 = torch.randn(3, 64, 12 * cfg.history + 1)
+elo3 = torch.tensor([1200, 1500, 1900], dtype=torch.long)
+
 with torch.no_grad():
-    ref = model(tok, elo, elo)
+    ref1 = model(tok1, elo1, elo1)
+    ref3 = model(tok3, elo3, elo3)
     MHA.forward = manual_mha
-    got = model(tok, elo, elo)
-for r, g in zip(ref, got):
-    d = (r - g).abs().max().item()
-    print("rewrite diff", d)
-    assert d < 1e-4
+    got1 = model(tok1, elo1, elo1)
+    got3 = model(tok3, elo3, elo3)
+
+for label, ref, got in [("B=1", ref1, got1), ("B=3", ref3, got3)]:
+    diffs = [(r - g).abs().max().item() for r, g in zip(ref, got)]
+    print(f"rewrite diff ({label}):", diffs)
+    assert max(diffs) < 1e-4
 
 names = ["tokens", "self_elos", "oppo_elos",
          "logits_move", "logits_value", "logits_ponder"]
-torch.onnx.export(model, (tok, elo, elo), a.out,
+torch.onnx.export(model, (tok1, elo1, elo1), a.out,
                   input_names=names[:3], output_names=names[3:],
                   dynamic_axes={n: {0: "batch"} for n in names},
                   opset_version=17, do_constant_folding=True)
 
-import numpy as np
-import onnxruntime as ort
 sess = ort.InferenceSession(a.out, providers=["CPUExecutionProvider"])
-o = sess.run(None, {"tokens": tok.numpy(), "self_elos": elo.numpy(),
-                    "oppo_elos": elo.numpy()})
-print("ORT diff", max(float(np.abs(x - y.detach().numpy()).max())
-                       for x, y in zip(o, got)))
+for label, tok, elo, got in [("B=1", tok1, elo1, got1), ("B=3", tok3, elo3, got3)]:
+    B = tok.shape[0]
+    o = sess.run(None, {"tokens": tok.numpy(), "self_elos": elo.numpy(),
+                        "oppo_elos": elo.numpy()})
+    assert o[0].shape == (B, 4352), o[0].shape
+    assert o[1].shape == (B, 3), o[1].shape
+    assert o[2].shape == (B,), o[2].shape
+    diffs = [float(np.abs(x - y.detach().numpy()).max()) for x, y in zip(o, got)]
+    print(f"ORT diff ({label}):", diffs)
+    assert max(diffs) < 1e-3
 '''
 write("tools/export_onnx.py", EXPORT, "tools/export_onnx.py")
 
