@@ -2,14 +2,13 @@
 # -*- coding: utf-8 -*-
 """DroidFish patches:
 - Removes built-in Stockfish (keeps GTB, RTB, nativeutil).
-- Adds in-process Maia3 ONNX engine (fixed shapes, batching, top-p, MultiPV).
-- Full Lc0 pro/hidden support without touching files:
-    * auto --show-hidden for lc0/leela binaries & OEX packages
-    * Extra UCI setoptions field sent directly (bypasses options.contains())
-    * blocks ConfigFile in EditOptions, keeps real binary name, captures stderr
-    * exposes UCI_* (UCI_ShowWDL, UCI_ShowMovesLeft) in proMode
-    * handles >32-bit spin options as StringOption
-- Dual persistent DroidComputerPlayer instances for TWO_COMPUTERS battles.
+- Adds in-process Maia3 ONNX engine (fixes sq*12 copy bug, float[][], batch k,
+  moveIndex, top-p, argmax, no env.close(), real time/nodes/nps, per-slot .ini).
+- Full Lc0 pro/hidden support (auto --show-hidden, Extra UCI setoptions,
+  blocks ConfigFile, preserves binary name, captures stderr, >32-bit spin).
+- Proper dual-engine battles (2 persistent players, per-side picker dialog,
+  per-side .white.ini/.black.ini, per-side EditOptions & Elo, swap sides).
+- Analysis-only WDL & MovesLeft text line + removes blocking engine Toast.
 """
 import re
 import sys
@@ -99,6 +98,13 @@ if app_mk_path.is_file():
 p, t = load("DroidFishApp/src/main/java/org/petero/droidfish/engine/UCIEngineBase.java")
 o = t
 
+t = sub(
+    t,
+    '    protected boolean isUCI;',
+    '    protected boolean isUCI;\n'
+    '    protected String slot = "main";',
+)
+
 t = resub(
     t,
     r'public static UCIEngine getEngine\(String engine,\s*EngineOptions engineOptions, Report report\) \{.*?\n    \}',
@@ -113,7 +119,7 @@ t = resub(
     '        if ("cuckoochess".equals(engine) || "stockfish".equals(engine))\n'
     '            return new CuckooChessEngine();\n'
     '        else if ("maia3".equals(engine))\n'
-    '            return new Maia3Engine();\n'
+    '            return new Maia3Engine(slot);\n'
     '        else if (EngineUtil.isOpenExchangeEngine(engine))\n'
     '            return new OpenExchangeEngine(engine, engineOptions.workDir, slot, report);\n'
     '        else if (EngineUtil.isNetEngine(engine))\n'
@@ -122,6 +128,36 @@ t = resub(
     '            return new ExternalEngine(engine, engineOptions.workDir, slot, report);\n'
     '    }',
     flags=re.DOTALL,
+)
+
+t = sub(
+    t,
+    '    @Override\n'
+    '    public final void applyIniFile() {\n'
+    '        File optionsFile = getOptionsFile();',
+    '    /** Default (shared) options file used as fallback when no per-slot .ini exists yet. */\n'
+    '    protected File getDefaultOptionsFile() {\n'
+    '        return getOptionsFile();\n'
+    '    }\n'
+    '\n'
+    '    /** Resolve per-side options file (<name>.white.ini / <name>.black.ini). */\n'
+    '    protected final File resolveSlotOptionsFile(File baseIni) {\n'
+    '        if (!"white".equals(slot) && !"black".equals(slot))\n'
+    '            return baseIni;\n'
+    '        String path = baseIni.getAbsolutePath();\n'
+    '        if (path.endsWith(".ini"))\n'
+    '            return new File(path.substring(0, path.length() - 4) + "." + slot + ".ini");\n'
+    '        return new File(path + "." + slot + ".ini");\n'
+    '    }\n'
+    '\n'
+    '    @Override\n'
+    '    public final void applyIniFile() {\n'
+    '        File optionsFile = getOptionsFile();\n'
+    '        if (!optionsFile.exists()) {\n'
+    '            File fallback = getDefaultOptionsFile();\n'
+    '            if (fallback != null && fallback.exists())\n'
+    '                optionsFile = fallback;\n'
+    '        }',
 )
 
 t = resub(
@@ -185,7 +221,6 @@ t = sub(
     t,
     '    private File engineFileName;',
     '    private File engineFileName;\n'
-    '    private final String slot;\n'
     '    private boolean startedProMode = false;\n'
     '    private final StringBuilder lastStderr = new StringBuilder();',
 )
@@ -292,6 +327,23 @@ t = sub(
 
 t = sub(
     t,
+    '    @Override\n'
+    '    protected File getOptionsFile() {\n'
+    '        return new File(engineFileName.getAbsolutePath() + ".ini");\n'
+    '    }',
+    '    @Override\n'
+    '    protected File getDefaultOptionsFile() {\n'
+    '        return new File(engineFileName.getAbsolutePath() + ".ini");\n'
+    '    }\n'
+    '\n'
+    '    @Override\n'
+    '    protected File getOptionsFile() {\n'
+    '        return resolveSlotOptionsFile(getDefaultOptionsFile());\n'
+    '    }',
+)
+
+t = sub(
+    t,
     '        if (!optionsInitialized)\n'
     '            return true;\n'
     '        if (hashMB != getHashMB(engineOptions))',
@@ -324,6 +376,11 @@ t = sub(
     '    private volatile String blackSearchLimit = "";\n'
     '    private volatile String extraSetOptions = "";\n'
     '    private String appliedExtraSetOptions = "";\n'
+    '    private volatile boolean statHasWdl = false;\n'
+    '    private volatile int statWdlW = 0;\n'
+    '    private volatile int statWdlD = 0;\n'
+    '    private volatile int statWdlL = 0;\n'
+    '    private volatile int statMovesLeft = -1;\n'
     '\n'
     '    /** "nodes N", "depth N", "movetime N", or empty = clock. */\n'
     '    public final void setSearchLimits(String white, String black) {\n'
@@ -334,6 +391,22 @@ t = sub(
     '    /** Extra UCI setoptions (Name=value or full "setoption ..."), separated by \\n or ; */\n'
     '    public final void setExtraSetOptions(String opts) {\n'
     '        extraSetOptions = opts != null ? opts : "";\n'
+    '    }\n'
+    '\n'
+    '    /** Formatted WDL / MovesLeft string for analysis mode. */\n'
+    '    public final String getExtraStatsStr(boolean swapWL) {\n'
+    '        if (!statHasWdl && statMovesLeft < 0)\n'
+    '            return "";\n'
+    '        StringBuilder ex = new StringBuilder();\n'
+    '        if (statHasWdl) {\n'
+    '            int w = swapWL ? statWdlL : statWdlW;\n'
+    '            int l = swapWL ? statWdlW : statWdlL;\n'
+    '            ex.append(String.format(Locale.US, " W:%.1f%% D:%.1f%% L:%.1f%%",\n'
+    '                    w / 10.0, statWdlD / 10.0, l / 10.0));\n'
+    '        }\n'
+    '        if (statMovesLeft >= 0)\n'
+    '            ex.append(String.format(Locale.US, " ML:%d", statMovesLeft));\n'
+    '        return ex.toString();\n'
     '    }\n'
     '\n'
     '    /** Send raw setoptions directly, bypassing options.contains() (Lc0 hidden options). */\n'
@@ -355,10 +428,8 @@ t = sub(
     '                    String v = line.substring(eq + 1).trim();\n'
     '                    if (k.isEmpty() || k.equalsIgnoreCase("configfile"))\n'
     '                        continue;\n'
-    '                    // Lc0 BoolOption::ValidateBoolString requires lowercase true/false\n'
     '                    if (v.equalsIgnoreCase("true")) v = "true";\n'
     '                    else if (v.equalsIgnoreCase("false")) v = "false";\n'
-    '                    // Lc0 StringOption does not treat "<empty>" specially; pass empty value.\n'
     '                    uci.writeLineToEngine("setoption name " + k + " value " + v);\n'
     '                }\n'
     '            }\n'
@@ -469,11 +540,43 @@ t = t[:m.start()] + new_go + t[m.end():]
 
 t = sub(
     t,
+    '        statCurrMove = "";\n'
+    '        statCurrMoveNr = 0;',
+    '        statCurrMove = "";\n'
+    '        statCurrMoveNr = 0;\n'
+    '        statHasWdl = false;\n'
+    '        statWdlW = statWdlD = statWdlL = 0;\n'
+    '        statMovesLeft = -1;',
+)
+
+t = sub(
+    t,
+    '            int pvNum = 0;\n'
+    '            while (i < nTokens - 1) {',
+    '            int pvNum = 0;\n'
+    '            int lineWdlW = -1, lineWdlD = -1, lineWdlL = -1;\n'
+    '            int lineMovesLeft = -1;\n'
+    '            while (i < nTokens - 1) {',
+)
+
+t = sub(
+    t,
     '                } else if (is.equals("multipv")) {',
+    '                } else if (is.equals("wdl")) {\n'
+    '                    if (i + 2 < nTokens) {\n'
+    '                        lineWdlW = Integer.parseInt(tokens[i++]);\n'
+    '                        lineWdlD = Integer.parseInt(tokens[i++]);\n'
+    '                        lineWdlL = Integer.parseInt(tokens[i++]);\n'
+    '                    } else {\n'
+    '                        break;\n'
+    '                    }\n'
+    '                } else if (is.equals("movesleft")) {\n'
+    '                    lineMovesLeft = Integer.parseInt(tokens[i++]);\n'
     '                } else if (is.equals("string")) {\n'
     '                    break;\n'
     '                } else if (is.equals("multipv")) {',
 )
+
 t = sub(
     t,
     '                    if (tokens[i].equals("upperbound")) {',
@@ -483,6 +586,25 @@ t = sub(
     t,
     '                    } else if (tokens[i].equals("lowerbound")) {',
     '                    } else if (i < nTokens && tokens[i].equals("lowerbound")) {',
+)
+
+t = sub(
+    t,
+    '            if (havePvData) {',
+    '            if (pvNum == 0) {\n'
+    '                if (lineWdlW >= 0 && lineWdlD >= 0 && lineWdlL >= 0) {\n'
+    '                    statWdlW = lineWdlW;\n'
+    '                    statWdlD = lineWdlD;\n'
+    '                    statWdlL = lineWdlL;\n'
+    '                    statHasWdl = true;\n'
+    '                    statsModified = true;\n'
+    '                }\n'
+    '                if (lineMovesLeft >= 0) {\n'
+    '                    statMovesLeft = lineMovesLeft;\n'
+    '                    statsModified = true;\n'
+    '                }\n'
+    '            }\n'
+    '            if (havePvData) {',
 )
 save(p, o, t, "DroidComputerPlayer.java")
 
@@ -505,6 +627,7 @@ t = sub(
     '    private SearchListener listener;',
     '    private String engine = "";\n'
     '    private String engineBlack = "";\n'
+    '    private String blackNetworkID = "";\n'
     '    private String whiteEngineName = "Computer";\n'
     '    private String blackEngineName = "Computer";\n'
     '    private String whiteSearchLimit = "";\n'
@@ -550,6 +673,20 @@ t = sub(
 
 t = sub(
     t,
+    '    private int getEloToUse() {\n'
+    '        return eloData().getEloToUse();\n'
+    '    }',
+    '    private int getEloToUse() {\n'
+    '        return eloData(false).getEloToUse();\n'
+    '    }\n'
+    '\n'
+    '    private int getEloToUse(boolean forBlack) {\n'
+    '        return eloData(forBlack).getEloToUse();\n'
+    '    }',
+)
+
+t = sub(
+    t,
     '    public final synchronized void setBookOptions(BookOptions options) {\n'
     '        if (!bookOptions.equals(options)) {\n'
     '            bookOptions = options;\n'
@@ -567,18 +704,25 @@ t = sub(
     '        return isTwoComputers() && !engineBlack.isEmpty();\n'
     '    }\n'
     '\n'
+    '    private EngineOptions copyOptsFor(boolean forBlack) {\n'
+    '        EngineOptions eo = new EngineOptions(engineOptions);\n'
+    '        if (forBlack)\n'
+    '            eo.networkID = blackNetworkID;\n'
+    '        return eo;\n'
+    '    }\n'
+    '\n'
     '    private void ensurePlayers() {\n'
     '        if (computerPlayer == null) {\n'
     '            computerPlayer = new DroidComputerPlayer(listener, "white");\n'
     '            computerPlayer.setBookOptions(bookOptions);\n'
-    '            computerPlayer.setEngineOptions(new EngineOptions(engineOptions));\n'
+    '            computerPlayer.setEngineOptions(copyOptsFor(false));\n'
     '            computerPlayer.setSearchLimits(whiteSearchLimit, blackSearchLimit);\n'
     '            computerPlayer.setExtraSetOptions(extraSetOptions);\n'
     '        }\n'
     '        if (computerPlayerBlack == null) {\n'
     '            computerPlayerBlack = new DroidComputerPlayer(listenerBlack, "black");\n'
     '            computerPlayerBlack.setBookOptions(bookOptions);\n'
-    '            computerPlayerBlack.setEngineOptions(new EngineOptions(engineOptions));\n'
+    '            computerPlayerBlack.setEngineOptions(copyOptsFor(true));\n'
     '            computerPlayerBlack.setSearchLimits(whiteSearchLimit, blackSearchLimit);\n'
     '            computerPlayerBlack.setExtraSetOptions(extraSetOptions);\n'
     '        }\n'
@@ -601,14 +745,41 @@ t = sub(
     '            computerPlayerBlack.setExtraSetOptions(extraSetOptions);\n'
     '    }\n'
     '\n'
+    '    public final synchronized void setBlackNetworkID(String id) {\n'
+    '        blackNetworkID = id != null ? id : "";\n'
+    '        if (computerPlayerBlack != null)\n'
+    '            computerPlayerBlack.setEngineOptions(copyOptsFor(true));\n'
+    '    }\n'
+    '\n'
     '    /** Engine for black moves; empty = same as white engine. */\n'
     '    public final synchronized void setEngineBlack(String engine) {\n'
     '        if (!engine.equals(this.engineBlack)) {\n'
     '            this.engineBlack = engine;\n'
-    '            if (computerPlayerBlack != null && !useDualEngines())\n'
+    '            if (computerPlayerBlack != null)\n'
     '                computerPlayerBlack.shutdownEngine();\n'
     '            restartSearch();\n'
     '        }\n'
+    '    }\n'
+    '\n'
+    '    public final synchronized String getEngineBlack() {\n'
+    '        return engineBlack;\n'
+    '    }\n'
+    '\n'
+    '    public final synchronized void swapEngines() {\n'
+    '        if (engineBlack.isEmpty())\n'
+    '            return;\n'
+    '        String tmp = engine;\n'
+    '        engine = engineBlack;\n'
+    '        engineBlack = tmp;\n'
+    '        String tmpName = whiteEngineName;\n'
+    '        whiteEngineName = blackEngineName;\n'
+    '        blackEngineName = tmpName;\n'
+    '        if (computerPlayer != null)\n'
+    '            computerPlayer.shutdownEngine();\n'
+    '        if (computerPlayerBlack != null)\n'
+    '            computerPlayerBlack.shutdownEngine();\n'
+    '        restartSearch();\n'
+    '        gui.updateEngineTitle(getEloToUse());\n'
     '    }\n'
     '\n'
     '    private String engineForSide(boolean whiteToMove) {\n'
@@ -637,9 +808,119 @@ t = sub(
     '            if (computerPlayer != null)\n'
     '                computerPlayer.setEngineOptions(engineOptions);',
     '            if (computerPlayer != null)\n'
-    '                computerPlayer.setEngineOptions(new EngineOptions(engineOptions));\n'
+    '                computerPlayer.setEngineOptions(copyOptsFor(false));\n'
     '            if (computerPlayerBlack != null)\n'
-    '                computerPlayerBlack.setEngineOptions(new EngineOptions(engineOptions));',
+    '                computerPlayerBlack.setEngineOptions(copyOptsFor(true));',
+)
+
+t = sub(
+    t,
+    '    public final synchronized void setEngine(String engine) {\n'
+    '        if (!engine.equals(this.engine)) {\n'
+    '            this.engine = engine;\n'
+    '            restartSearch();\n'
+    '        }\n'
+    '    }',
+    '    public final synchronized void setEngine(String engine) {\n'
+    '        if (!engine.equals(this.engine)) {\n'
+    '            this.engine = engine;\n'
+    '            if (computerPlayer != null && useDualEngines())\n'
+    '                computerPlayer.shutdownEngine();\n'
+    '            restartSearch();\n'
+    '        }\n'
+    '    }',
+)
+
+t = sub(
+    t,
+    '    /** Set engine strength. Restart computer thinking if appropriate. */\n'
+    '    public final synchronized void setStrength(boolean limitStrength, int elo) {\n'
+    '        EloData d = eloData();\n'
+    '        int oldElo = d.getEloToUse();\n'
+    '        d.limitStrength = limitStrength;\n'
+    '        d.elo = elo;\n'
+    '        int newElo = d.getEloToUse();\n'
+    '        if (oldElo != newElo) {\n'
+    '            if (computerPlayer != null)\n'
+    '                computerPlayer.setStrength(newElo);\n'
+    '            restartSearch();\n'
+    '            gui.updateEngineTitle(newElo);\n'
+    '        }\n'
+    '    }\n'
+    '\n'
+    '    /** Return engine Elo strength data. */\n'
+    '    public final synchronized EloData eloData() {\n'
+    '        if (computerPlayer == null)\n'
+    '            return new EloData();\n'
+    '        return computerPlayer.getEloData();\n'
+    '    }\n'
+    '\n'
+    '    /** Set engine UCI options. */\n'
+    '    public final synchronized void setEngineUCIOptions(Map<String,String> uciOptions) {\n'
+    '        if (computerPlayer != null)\n'
+    '            computerPlayer.setEngineUCIOptions(uciOptions);\n'
+    '    }',
+    '    /** Set engine strength. Restart computer thinking if appropriate. */\n'
+    '    public final synchronized void setStrength(boolean limitStrength, int elo) {\n'
+    '        setStrength(false, limitStrength, elo);\n'
+    '    }\n'
+    '\n'
+    '    public final synchronized void setStrength(boolean forBlack, boolean limitStrength, int elo) {\n'
+    '        DroidComputerPlayer cp = forBlack ? computerPlayerBlack : computerPlayer;\n'
+    '        EloData d = eloData(forBlack);\n'
+    '        int oldElo = d.getEloToUse();\n'
+    '        d.limitStrength = limitStrength;\n'
+    '        d.elo = elo;\n'
+    '        int newElo = d.getEloToUse();\n'
+    '        if (oldElo != newElo) {\n'
+    '            if (cp != null)\n'
+    '                cp.setStrength(newElo);\n'
+    '            restartSearch();\n'
+    '            gui.updateEngineTitle(getEloToUse());\n'
+    '        }\n'
+    '    }\n'
+    '\n'
+    '    /** Return engine Elo strength data. */\n'
+    '    public final synchronized EloData eloData() {\n'
+    '        return eloData(false);\n'
+    '    }\n'
+    '\n'
+    '    public final synchronized EloData eloData(boolean forBlack) {\n'
+    '        DroidComputerPlayer cp = forBlack ? computerPlayerBlack : computerPlayer;\n'
+    '        if (cp == null)\n'
+    '            return new EloData();\n'
+    '        return cp.getEloData();\n'
+    '    }\n'
+    '\n'
+    '    /** Set engine UCI options. */\n'
+    '    public final synchronized void setEngineUCIOptions(Map<String,String> uciOptions) {\n'
+    '        setEngineUCIOptions(false, uciOptions);\n'
+    '    }\n'
+    '\n'
+    '    public final synchronized void setEngineUCIOptions(boolean forBlack, Map<String,String> uciOptions) {\n'
+    '        DroidComputerPlayer cp = forBlack ? computerPlayerBlack : computerPlayer;\n'
+    '        if (cp != null)\n'
+    '            cp.setEngineUCIOptions(uciOptions);\n'
+    '    }',
+)
+
+t = sub(
+    t,
+    '    public final synchronized UCIOptions getUCIOptions() {\n'
+    '        if (computerPlayer == null || !computerPlayer.computerLoaded())\n'
+    '            return null;\n'
+    '        return computerPlayer.getUCIOptions();\n'
+    '    }',
+    '    public final synchronized UCIOptions getUCIOptions() {\n'
+    '        return getUCIOptions(false);\n'
+    '    }\n'
+    '\n'
+    '    public final synchronized UCIOptions getUCIOptions(boolean forBlack) {\n'
+    '        DroidComputerPlayer cp = forBlack ? computerPlayerBlack : computerPlayer;\n'
+    '        if (cp == null || !cp.computerLoaded())\n'
+    '            return null;\n'
+    '        return cp.getUCIOptions();\n'
+    '    }',
 )
 
 t = sub(
@@ -710,6 +991,25 @@ t = sub(
 
 t = sub(
     t,
+    '                if (currHash > 0)\n'
+    '                    statStrTmp.append(String.format(Locale.US, " h:%d", currHash / 10));\n'
+    '            }',
+    '                if (currHash > 0)\n'
+    '                    statStrTmp.append(String.format(Locale.US, " h:%d", currHash / 10));\n'
+    '                if (gameMode != null && gameMode.analysisMode()) {\n'
+    '                    DroidComputerPlayer cp = forBlack ? computerPlayerBlack : computerPlayer;\n'
+    '                    if (cp != null) {\n'
+    '                        boolean swapWL = !whiteMove && gui.whiteBasedScores();\n'
+    '                        String extra = cp.getExtraStatsStr(swapWL);\n'
+    '                        if (!extra.isEmpty())\n'
+    '                            statStrTmp.append(extra);\n'
+    '                    }\n'
+    '                }\n'
+    '            }',
+)
+
+t = sub(
+    t,
     '        @Override\n'
     '        public void notifyEngineName(String engineName) {\n'
     '            gui.runOnUIThread(() -> {\n'
@@ -721,7 +1021,6 @@ t = sub(
     '        public void notifyEngineName(String engineName) {\n'
     '            gui.runOnUIThread(() -> {\n'
     '                updatePlayerNames(forBlack, engineName);\n'
-    '                gui.reportEngineName(engineName);\n'
     '                gui.updateEngineTitle(getEloToUse());\n'
     '            });\n'
     '        }',
@@ -797,7 +1096,7 @@ t = resub(
     '                            searchId, now, ph.first, ph.second, currPos,\n'
     '                            game.haveDrawOffer(),\n'
     '                            wTime, bTime, wInc, bInc, movesToGo,\n'
-    '                            false, null, moverEng, getEloToUse());\n'
+    '                            false, null, moverEng, getEloToUse(!wtm));\n'
     '                    mover.queueSearchRequest(sr);\n'
     '                }\n'
     '                if (!waiter.computerLoaded())\n'
@@ -838,7 +1137,7 @@ t = resub(
     '                        game.haveDrawOffer(),\n'
     '                        wTime, bTime, wInc, bInc, movesToGo,\n'
     '                        gui.ponderMode(), fPonderMove,\n'
-    '                        engineForSide(wtm ^ (fPonderMove != null)), getEloToUse());\n'
+    '                        engineForSide(wtm ^ (fPonderMove != null)), getEloToUse(false));\n'
     '                computerPlayer.queueSearchRequest(sr);\n'
     '            } else {\n'
     '                computerPlayer.queueStartEngine(searchId, engine);\n'
@@ -850,18 +1149,40 @@ t = resub(
 
 t = resub(
     t,
-    r'    private synchronized void updatePlayerNames\(String engineName\) \{.*?\n    \}',
+    r'    private void setPlayerNames\(Game game\) \{.*?\n    \}\n\n    private synchronized void updatePlayerNames\(String engineName\) \{.*?\n    \}',
+    '    private void setPlayerNames(Game game) {\n'
+    '        if (game != null) {\n'
+    '            if (computerPlayer != null)\n'
+    '                whiteEngineName = computerPlayer.getEngineName();\n'
+    '            if (computerPlayerBlack != null && useDualEngines())\n'
+    '                blackEngineName = computerPlayerBlack.getEngineName();\n'
+    '            String wEng = whiteEngineName;\n'
+    '            String bEng = useDualEngines() ? blackEngineName : whiteEngineName;\n'
+    '            int wElo = getEloToUse(false);\n'
+    '            int bElo = useDualEngines() ? getEloToUse(true) : wElo;\n'
+    '            if (wElo != Integer.MAX_VALUE)\n'
+    '                wEng += String.format(Locale.US, " (%d)", wElo);\n'
+    '            if (bElo != Integer.MAX_VALUE)\n'
+    '                bEng += String.format(Locale.US, " (%d)", bElo);\n'
+    '            String player = gui.playerName();\n'
+    '            String white = gameMode.playerWhite() ? player : wEng;\n'
+    '            String black = gameMode.playerBlack() ? player : bEng;\n'
+    '            game.tree.setPlayerNames(white, black);\n'
+    '        }\n'
+    '    }\n'
+    '\n'
     '    private synchronized void updatePlayerNames(boolean forBlack, String engineName) {\n'
     '        if (forBlack) blackEngineName = engineName;\n'
     '        else whiteEngineName = engineName;\n'
     '        if (game != null) {\n'
-    '            int elo = getEloToUse();\n'
     '            String wEng = whiteEngineName;\n'
     '            String bEng = useDualEngines() ? blackEngineName : whiteEngineName;\n'
-    '            if (elo != Integer.MAX_VALUE) {\n'
-    '                wEng += String.format(Locale.US, " (%d)", elo);\n'
-    '                bEng += String.format(Locale.US, " (%d)", elo);\n'
-    '            }\n'
+    '            int wElo = getEloToUse(false);\n'
+    '            int bElo = useDualEngines() ? getEloToUse(true) : wElo;\n'
+    '            if (wElo != Integer.MAX_VALUE)\n'
+    '                wEng += String.format(Locale.US, " (%d)", wElo);\n'
+    '            if (bElo != Integer.MAX_VALUE)\n'
+    '                bEng += String.format(Locale.US, " (%d)", bElo);\n'
     '            String white = gameMode.playerWhite() ? game.tree.white : wEng;\n'
     '            String black = gameMode.playerBlack() ? game.tree.black : bEng;\n'
     '            game.tree.setPlayerNames(white, black);\n'
@@ -902,12 +1223,6 @@ t = resub(
     'if (!"maia3".equals(engine) && !"cuckoochess".equals(engine))\n'
     '                engine = "cuckoochess";',
 )
-t = sub(
-    t,
-    'ids.add("cuckoochess"); items.add(getString(R.string.cuckoochess_engine));',
-    'ids.add("cuckoochess"); items.add(getString(R.string.cuckoochess_engine));\n'
-    '        ids.add("maia3"); items.add("Maia3 (NN)");',
-)
 
 t = sub(
     t,
@@ -928,7 +1243,7 @@ t = sub(
     '        String eb = settings.getString("engineBlack", "").trim();\n'
     '        if (!storageAvailable() && !"maia3".equals(eb) && !"cuckoochess".equals(eb))\n'
     '            eb = "";\n'
-    '        else if (!eb.isEmpty() && !eb.contains("/")\n'
+    '        else if (!eb.isEmpty() && !eb.startsWith("/")\n'
     '                && !"maia3".equals(eb) && !"cuckoochess".equals(eb))\n'
     '            eb = Environment.getExternalStorageDirectory() + File.separator + engineDir + File.separator + eb;\n'
     '        ctrl.setEngineBlack(eb);\n'
@@ -970,9 +1285,383 @@ t = sub(
     '            if (elo != Integer.MAX_VALUE)\n'
     '                eName = String.format(Locale.US, "%s: %d", eName, elo);',
 )
+
+t = resub(
+    t,
+    r'    private void computeNetEngineID\(\) \{.*?\n    \}',
+    '    private String readNetEngineID(String engine) {\n'
+    '        try {\n'
+    '            if (engine != null && !engine.isEmpty() && EngineUtil.isNetEngine(engine)) {\n'
+    '                String[] lines = FileUtil.readFile(engine);\n'
+    '                if (lines.length >= 3)\n'
+    '                    return lines[1] + ":" + lines[2];\n'
+    '            }\n'
+    '        } catch (IOException ignore) {\n'
+    '        }\n'
+    '        return "";\n'
+    '    }\n'
+    '\n'
+    '    private void computeNetEngineID() {\n'
+    '        String wEng = settings.getString("engine", "cuckoochess");\n'
+    '        engineOptions.networkID = readNetEngineID(wEng);\n'
+    '        if (ctrl != null)\n'
+    '            ctrl.setBlackNetworkID(readNetEngineID(ctrl.getEngineBlack()));\n'
+    '    }',
+    flags=re.DOTALL,
+)
+
+t = sub(
+    t,
+    '        case SET_STRENGTH:\n'
+    '            reShowDialog(SET_STRENGTH_DIALOG);\n'
+    '            break;',
+    '        case SET_STRENGTH:\n'
+    '            if (ctrl.getGameMode().getModeNr() == GameMode.TWO_COMPUTERS\n'
+    '                    && !settings.getString("engineBlack", "").trim().isEmpty())\n'
+    '                reShowDialog(SET_STRENGTH_SIDE_DIALOG);\n'
+    '            else\n'
+    '                reShowDialog(SET_STRENGTH_DIALOG);\n'
+    '            break;',
+)
+
+t = sub(
+    t,
+    '    static private final int RESULT_EDITOPTIONS = 10;',
+    '    static private final int RESULT_EDITOPTIONS       = 10;\n'
+    '    static private final int RESULT_EDITOPTIONS_BLACK = 11;',
+)
+
+t = sub(
+    t,
+    '        case RESULT_EDITOPTIONS:\n'
+    '            if (resultCode == RESULT_OK) {\n'
+    '                @SuppressWarnings("unchecked")\n'
+    '                Map<String,String> uciOpts =\n'
+    '                    (Map<String,String>)data.getSerializableExtra("org.petero.droidfish.ucioptions");\n'
+    '                ctrl.setEngineUCIOptions(uciOpts);\n'
+    '            }\n'
+    '            break;',
+    '        case RESULT_EDITOPTIONS:\n'
+    '        case RESULT_EDITOPTIONS_BLACK:\n'
+    '            if (resultCode == RESULT_OK) {\n'
+    '                @SuppressWarnings("unchecked")\n'
+    '                Map<String,String> uciOpts =\n'
+    '                    (Map<String,String>)data.getSerializableExtra("org.petero.droidfish.ucioptions");\n'
+    '                ctrl.setEngineUCIOptions(requestCode == RESULT_EDITOPTIONS_BLACK, uciOpts);\n'
+    '            }\n'
+    '            break;',
+)
+
+t = sub(
+    t,
+    '            } else { // two computers\n'
+    '                flipped = !cb.pos.whiteMove;\n'
+    '            }',
+    '            } else { // two computers: keep board stable instead of flipping every ply\n'
+    '                flipped = boardFlipped;\n'
+    '            }',
+)
+
+t = sub(
+    t,
+    '    static private final int SET_STRENGTH_DIALOG = 28;',
+    '    static private final int SET_STRENGTH_DIALOG = 28;\n'
+    '    static private final int SELECT_ENGINE_DIALOG_BLACK = 29;\n'
+    '    static private final int SET_STRENGTH_DIALOG_BLACK = 30;\n'
+    '    static private final int SET_STRENGTH_SIDE_DIALOG = 31;',
+)
+
+t = sub(
+    t,
+    '        case SET_STRENGTH_DIALOG:            return setStrengthDialog();',
+    '        case SET_STRENGTH_DIALOG:            return setStrengthDialog(false);\n'
+    '        case SET_STRENGTH_DIALOG_BLACK:      return setStrengthDialog(true);\n'
+    '        case SET_STRENGTH_SIDE_DIALOG:       return setStrengthSideDialog();',
+)
+
+t = sub(
+    t,
+    '        case SELECT_ENGINE_DIALOG_NOMANAGE:  return selectEngineDialog(true);',
+    '        case SELECT_ENGINE_DIALOG_NOMANAGE:  return selectEngineDialog(true, false);\n'
+    '        case SELECT_ENGINE_DIALOG_BLACK:     return selectEngineDialog(false, true);',
+)
+
+t = sub(
+    t,
+    '        case SELECT_ENGINE_DIALOG:           return selectEngineDialog(false);',
+    '        case SELECT_ENGINE_DIALOG:           return selectEngineDialog(false, false);',
+)
+
+t = sub(
+    t,
+    '    private Dialog setStrengthDialog() {\n'
+    '        EloStrengthSetter m = new EloStrengthSetter();\n'
+    '        return m.getDialog();\n'
+    '    }\n'
+    '\n'
+    '    /** Handle user interface to set engine strength. */\n'
+    '    private class EloStrengthSetter {\n'
+    '        private final EloData eloData = ctrl.eloData();',
+    '    private Dialog setStrengthSideDialog() {\n'
+    '        final String[] items = { "White engine", "Black engine" };\n'
+    '        AlertDialog.Builder builder = new AlertDialog.Builder(this);\n'
+    '        builder.setTitle(R.string.set_engine_strength);\n'
+    '        builder.setItems(items, (dialog, item) ->\n'
+    '            reShowDialog(item == 1 ? SET_STRENGTH_DIALOG_BLACK : SET_STRENGTH_DIALOG));\n'
+    '        return builder.create();\n'
+    '    }\n'
+    '\n'
+    '    private Dialog setStrengthDialog(boolean forBlack) {\n'
+    '        EloStrengthSetter m = new EloStrengthSetter(forBlack);\n'
+    '        return m.getDialog();\n'
+    '    }\n'
+    '\n'
+    '    /** Handle user interface to set engine strength. */\n'
+    '    private class EloStrengthSetter {\n'
+    '        private final boolean forBlack;\n'
+    '        private final EloData eloData;\n'
+    '        EloStrengthSetter(boolean forBlack) {\n'
+    '            this.forBlack = forBlack;\n'
+    '            this.eloData = ctrl.eloData(forBlack);\n'
+    '        }',
+)
+
+t = sub(
+    t,
+    '            builder.setTitle(R.string.set_engine_strength);',
+    '            String sTitle = getString(R.string.set_engine_strength);\n'
+    '            if (ctrl.getGameMode().getModeNr() == GameMode.TWO_COMPUTERS)\n'
+    '                sTitle += forBlack ? " (Black)" : " (White)";\n'
+    '            builder.setTitle(sTitle);',
+)
+
+t = sub(
+    t,
+    '                ctrl.setStrength(limitStrength, elo);',
+    '                ctrl.setStrength(forBlack, limitStrength, elo);',
+)
+
+t = resub(
+    t,
+    r'    private Dialog selectEngineDialog\(final boolean abortOnCancel\) \{.*?\n    \}\n\n    private interface Loader',
+    '    private Dialog selectEngineDialog(final boolean abortOnCancel, final boolean forBlack) {\n'
+    '        final ArrayList<String> items = new ArrayList<>();\n'
+    '        final ArrayList<String> ids = new ArrayList<>();\n'
+    '        if (forBlack) {\n'
+    '            ids.add(""); items.add("<Same as White>");\n'
+    '        }\n'
+    '        ids.add("cuckoochess"); items.add(getString(R.string.cuckoochess_engine));\n'
+    '        ids.add("maia3"); items.add("Maia3 (NN)");\n'
+    '\n'
+    '        if (storageAvailable()) {\n'
+    '            final String sep = File.separator;\n'
+    '            final String base = Environment.getExternalStorageDirectory() + sep + engineDir + sep;\n'
+    '            {\n'
+    '                ChessEngineResolver resolver = new ChessEngineResolver(this);\n'
+    '                List<ChessEngine> engines = resolver.resolveEngines();\n'
+    '                ArrayList<Pair<String,String>> oexEngines = new ArrayList<>();\n'
+    '                for (ChessEngine engine : engines) {\n'
+    '                    if ((engine.getName() != null) && (engine.getFileName() != null) &&\n'
+    '                            (engine.getPackageName() != null)) {\n'
+    '                        oexEngines.add(new Pair<>(EngineUtil.openExchangeFileName(engine),\n'
+    '                                engine.getName()));\n'
+    '                    }\n'
+    '                }\n'
+    '                Collections.sort(oexEngines, (lhs, rhs) -> lhs.second.compareTo(rhs.second));\n'
+    '                for (Pair<String,String> eng : oexEngines) {\n'
+    '                    ids.add(base + EngineUtil.openExchangeDir + sep + eng.first);\n'
+    '                    items.add(eng.second);\n'
+    '                }\n'
+    '            }\n'
+    '\n'
+    '            String[] fileNames = FileUtil.findFilesInDirectory(engineDir,\n'
+    '                                                               fname -> !reservedEngineName(fname));\n'
+    '            for (String file : fileNames) {\n'
+    '                ids.add(base + file);\n'
+    '                items.add(file);\n'
+    '            }\n'
+    '        }\n'
+    '\n'
+    '        String currEngine = forBlack ? settings.getString("engineBlack", "").trim() : ctrl.getEngine();\n'
+    '        int defaultItem = 0;\n'
+    '        final int nEngines = items.size();\n'
+    '        for (int i = 0; i < nEngines; i++) {\n'
+    '            if (ids.get(i).equals(currEngine)) {\n'
+    '                defaultItem = i;\n'
+    '                break;\n'
+    '            }\n'
+    '        }\n'
+    '        AlertDialog.Builder builder = new AlertDialog.Builder(this);\n'
+    '        builder.setTitle(forBlack ? "Select Black Engine" : getString(R.string.select_chess_engine));\n'
+    '        builder.setSingleChoiceItems(items.toArray(new String[0]), defaultItem,\n'
+    '                (dialog, item) -> {\n'
+    '                    if ((item < 0) || (item >= nEngines))\n'
+    '                        return;\n'
+    '                    Editor editor = settings.edit();\n'
+    '                    String engine = ids.get(item);\n'
+    '                    if (forBlack) {\n'
+    '                        editor.putString("engineBlack", engine);\n'
+    '                        editor.apply();\n'
+    '                        dialog.dismiss();\n'
+    '                        setEngineBlackFromPrefs();\n'
+    '                        setEngineOptions(false);\n'
+    '                        setEngineTitle(ctrl.getEngine(), ctrl.eloData().getEloToUse());\n'
+    '                    } else {\n'
+    '                        editor.putString("engine", engine);\n'
+    '                        editor.apply();\n'
+    '                        dialog.dismiss();\n'
+    '                        setEngineOptions(false);\n'
+    '                        setEngine(engine);\n'
+    '                    }\n'
+    '                });\n'
+    '        builder.setOnCancelListener(dialog -> {\n'
+    '            if (!abortOnCancel)\n'
+    '                reShowDialog(MANAGE_ENGINES_DIALOG);\n'
+    '        });\n'
+    '        return builder.create();\n'
+    '    }\n\n    private interface Loader',
+    flags=re.DOTALL,
+)
+
+t = resub(
+    t,
+    r'    private Dialog manageEnginesDialog\(\) \{.*?\n    \}\n\n    /\*\* Return true if engine UCI options can be set now\. \*/\n    private boolean canSetEngineOptions\(\) \{.*?\n    \}\n\n    /\*\* Start activity to set engine options\. \*/\n    private void setEngineOptions\(\) \{.*?\n    \}',
+    '    private Dialog manageEnginesDialog() {\n'
+    '        final int SELECT_ENGINE       = 0;\n'
+    '        final int SELECT_ENGINE_BLACK = 1;\n'
+    '        final int SET_OPTS_WHITE      = 2;\n'
+    '        final int SET_OPTS_BLACK      = 3;\n'
+    '        final int SWAP_ENGINES        = 4;\n'
+    '        final int CONFIG_NET_ENGINE   = 5;\n'
+    '        boolean twoComp = ctrl.getGameMode().getModeNr() == GameMode.TWO_COMPUTERS;\n'
+    '        List<String> lst = new ArrayList<>();\n'
+    '        final List<Integer> actions = new ArrayList<>();\n'
+    '        if (twoComp) {\n'
+    '            lst.add("Select White Engine"); actions.add(SELECT_ENGINE);\n'
+    '            lst.add("Select Black Engine"); actions.add(SELECT_ENGINE_BLACK);\n'
+    '            if (canSetEngineOptions(false)) {\n'
+    '                lst.add("White Engine Options"); actions.add(SET_OPTS_WHITE);\n'
+    '            }\n'
+    '            if (canSetEngineOptions(true)) {\n'
+    '                lst.add("Black Engine Options"); actions.add(SET_OPTS_BLACK);\n'
+    '            }\n'
+    '            if (!settings.getString("engineBlack", "").trim().isEmpty()) {\n'
+    '                lst.add("Swap White / Black"); actions.add(SWAP_ENGINES);\n'
+    '            }\n'
+    '        } else {\n'
+    '            lst.add(getString(R.string.select_engine)); actions.add(SELECT_ENGINE);\n'
+    '            if (canSetEngineOptions(false)) {\n'
+    '                lst.add(getString(R.string.set_engine_options));\n'
+    '                actions.add(SET_OPTS_WHITE);\n'
+    '            }\n'
+    '        }\n'
+    '        lst.add(getString(R.string.configure_network_engine)); actions.add(CONFIG_NET_ENGINE);\n'
+    '        AlertDialog.Builder builder = new AlertDialog.Builder(this);\n'
+    '        builder.setTitle(R.string.option_manage_engines);\n'
+    '        builder.setItems(lst.toArray(new String[0]), (dialog, item) -> {\n'
+    '            switch (actions.get(item)) {\n'
+    '            case SELECT_ENGINE:\n'
+    '                reShowDialog(SELECT_ENGINE_DIALOG);\n'
+    '                break;\n'
+    '            case SELECT_ENGINE_BLACK:\n'
+    '                reShowDialog(SELECT_ENGINE_DIALOG_BLACK);\n'
+    '                break;\n'
+    '            case SET_OPTS_WHITE:\n'
+    '                setEngineOptions(false);\n'
+    '                break;\n'
+    '            case SET_OPTS_BLACK:\n'
+    '                setEngineOptions(true);\n'
+    '                break;\n'
+    '            case SWAP_ENGINES: {\n'
+    '                String w = settings.getString("engine", "cuckoochess");\n'
+    '                String b = settings.getString("engineBlack", "").trim();\n'
+    '                if (!b.isEmpty()) {\n'
+    '                    Editor ed = settings.edit();\n'
+    '                    ed.putString("engine", b);\n'
+    '                    ed.putString("engineBlack", w);\n'
+    '                    ed.apply();\n'
+    '                    ctrl.swapEngines();\n'
+    '                    setEngineOptions(false);\n'
+    '                }\n'
+    '                break;\n'
+    '            }\n'
+    '            case CONFIG_NET_ENGINE:\n'
+    '                reShowDialog(NETWORK_ENGINE_DIALOG);\n'
+    '                break;\n'
+    '            }\n'
+    '        });\n'
+    '        return builder.create();\n'
+    '    }\n'
+    '\n'
+    '    /** Return true if engine UCI options can be set now. */\n'
+    '    private boolean canSetEngineOptions() {\n'
+    '        return canSetEngineOptions(false);\n'
+    '    }\n'
+    '\n'
+    '    private boolean canSetEngineOptions(boolean forBlack) {\n'
+    '        if (!storageAvailable())\n'
+    '            return false;\n'
+    '        UCIOptions uciOpts = ctrl.getUCIOptions(forBlack);\n'
+    '        if (uciOpts == null)\n'
+    '            return false;\n'
+    '        for (String name : uciOpts.getOptionNames())\n'
+    '            if (uciOpts.getOption(name).visible)\n'
+    '                return true;\n'
+    '        return false;\n'
+    '    }\n'
+    '\n'
+    '    /** Start activity to set engine options. */\n'
+    '    private void setEngineOptions() {\n'
+    '        setEngineOptions(false);\n'
+    '    }\n'
+    '\n'
+    '    private void setEngineOptions(boolean forBlack) {\n'
+    '        Intent i = new Intent(DroidFish.this, EditOptions.class);\n'
+    '        UCIOptions uciOpts = ctrl.getUCIOptions(forBlack);\n'
+    '        if (uciOpts != null) {\n'
+    '            String engId = forBlack ? ctrl.getEngineBlack() : ctrl.getEngine();\n'
+    '            String label = shortEngineLabel(engId) + (forBlack ? " (Black)" : " (White)");\n'
+    '            i.putExtra("org.petero.droidfish.ucioptions", uciOpts);\n'
+    '            i.putExtra("org.petero.droidfish.enginename", label);\n'
+    '            i.putExtra("org.petero.droidfish.workDir", engineOptions.workDir);\n'
+    '            boolean localEngine = readNetEngineID(engId).isEmpty();\n'
+    '            i.putExtra("org.petero.droidfish.localEngine", localEngine);\n'
+    '            startActivityForResult(i, forBlack ? RESULT_EDITOPTIONS_BLACK : RESULT_EDITOPTIONS);\n'
+    '        }\n'
+    '    }',
+    flags=re.DOTALL,
+)
+
+t = sub(
+    t,
+    '                setEngine(engine);\n'
+    '            }\n'
+    '            dialog.cancel();',
+    '                setEngine(engine);\n'
+    '            }\n'
+    '            String eb = settings.getString("engineBlack", "");\n'
+    '            if (eb.equals(networkEngineToConfig)) {\n'
+    '                Editor editor = settings.edit();\n'
+    '                editor.putString("engineBlack", "");\n'
+    '                editor.apply();\n'
+    '                setEngineBlackFromPrefs();\n'
+    '            }\n'
+    '            dialog.cancel();',
+)
+
+t = resub(
+    t,
+    r'    @Override\n    public void reportEngineName\(String engine\) \{.*?\n    \}',
+    '    @Override\n'
+    '    public void reportEngineName(String engine) {\n'
+    '        // No Toast here: repeated bottom Toasts block screen touches on Android.\n'
+    '        // Engine names are already shown in the title bar and PGN headers.\n'
+    '    }',
+    flags=re.DOTALL,
+)
 save(p, o, t, "DroidFish.java")
 
-# ---------- 9. preferences.xml ----------
+# ---------- 9. DroidFishApp/src/main/res/xml/preferences.xml ----------
 p, t = load("DroidFishApp/src/main/res/xml/preferences.xml")
 if 'android:key="proEngineOptions"' not in t:
     o = t
@@ -994,10 +1683,6 @@ if 'android:key="proEngineOptions"' not in t:
         '        android:title="Black search limit"\n'
         '        android:summary="nodes 100000 / depth 18 / movetime 3000 / empty = clock"\n'
         '        android:defaultValue="" />\n'
-        '    <EditTextPreference android:key="engineBlack"\n'
-        '        android:title="Black engine (empty = same as white)"\n'
-        '        android:summary="maia3, cuckoochess, file name in DroidFish/uci, or full path"\n'
-        '        android:defaultValue="" />\n'
     )
     i = t.rfind("</PreferenceScreen>")
     if i < 0:
@@ -1005,7 +1690,7 @@ if 'android:key="proEngineOptions"' not in t:
     t = t[:i] + frag + t[i:]
     save(p, o, t, "preferences.xml")
 
-# ---------- 10. Maia3Engine.java (fixed) ----------
+# ---------- 10. Maia3Engine.java (sq*12 fixed + per-slot .ini + nodes/time/nps) ----------
 JAVA = r'''package org.petero.droidfish.engine;
 
 import ai.onnxruntime.OnnxTensor;
@@ -1067,6 +1752,14 @@ public class Maia3Engine extends UCIEngineBase {
     private String pendingBest = null;
     private boolean quit = false;
 
+    public Maia3Engine() {
+        this("main");
+    }
+
+    public Maia3Engine(String slot) {
+        this.slot = (slot == null || slot.isEmpty()) ? "main" : slot;
+    }
+
     @Override
     protected void startProcess() {
         engineThread = new Thread(this::mainLoop);
@@ -1075,9 +1768,14 @@ public class Maia3Engine extends UCIEngineBase {
     }
 
     @Override
-    protected File getOptionsFile() {
+    protected File getDefaultOptionsFile() {
         return new File(Environment.getExternalStorageDirectory(),
                 "/DroidFish/uci/maia3.ini");
+    }
+
+    @Override
+    protected File getOptionsFile() {
+        return resolveSlotOptionsFile(getDefaultOptionsFile());
     }
 
     @Override
@@ -1263,6 +1961,7 @@ public class Maia3Engine extends UCIEngineBase {
         }
         ArrayDeque<float[]> frames = buildFrames(pos);
         try {
+            long t0 = System.currentTimeMillis();
             float[] logits = runPolicy(frames);
             boolean[] ok = new boolean[VOCAB];
             for (Move m : legal)
@@ -1272,11 +1971,15 @@ public class Maia3Engine extends UCIEngineBase {
             ArrayList<Move> cands = topCandidates(pos, logits, legal,
                     Math.min(multiPV, legal.size()));
             int[] wdls = runValueBatch(pos, frames, cands);
+            int elapsed = (int) Math.max(1, System.currentTimeMillis() - t0);
+            int nodes = 1 + cands.size();
+            int nps = (int) ((nodes * 1000L) / elapsed);
             for (int r = 0; r < cands.size(); r++) {
                 int win = wdls[r * 3], draw = wdls[r * 3 + 1], loss = wdls[r * 3 + 2];
-                engineToGui.printLine("info depth 1 multipv %d score cp %d wdl %d %d %d pv %s",
+                engineToGui.printLine(
+                        "info depth 1 multipv %d score cp %d wdl %d %d %d nodes %d time %d nps %d pv %s",
                         r + 1, cpFromWdl(win, draw, loss), win, draw, loss,
-                        TextIO.moveToUCIString(cands.get(r)));
+                        nodes, elapsed, nps, TextIO.moveToUCIString(cands.get(r)));
             }
             String bm = TextIO.moveToUCIString(best);
             if (infinite) {
@@ -1359,7 +2062,7 @@ public class Maia3Engine extends UCIEngineBase {
                 padded[i] = first;
             for (int h = 0; h < HISTORY; h++)
                 for (int sq = 0; sq < 64; sq++)
-                    System.arraycopy(padded[h], 0, x[b][sq], h * 12, 12);
+                    System.arraycopy(padded[h], sq * 12, x[b][sq], h * 12, 12);
         }
         return x;
     }
@@ -1639,17 +2342,16 @@ public class Maia3Engine extends UCIEngineBase {
 write("DroidFishApp/src/main/java/org/petero/droidfish/engine/Maia3Engine.java",
       JAVA, "Maia3Engine.java")
 
-# ---------- 11. tools/export_onnx.py (tests B=1 and B=3) ----------
+# ---------- 11. tools/export_onnx.py (tests B=1, B=3 & verifies checkpoint keys) ----------
 EXPORT = r'''import argparse
 import numpy as np
 import onnxruntime as ort
 import torch
 import torch.nn.functional as F
 from torch.nn import RMSNorm
-from maia3.models import MHA
+from maia3.models import MHA, MAIA3Model
 from maia3.model_registry import (resolve_model_spec, apply_model_config,
                                   resolve_checkpoint_path)
-from maia3.uci import load_model
 
 
 def manual_mha(self, query, key=None, value=None, need_weights=False,
@@ -1686,7 +2388,17 @@ spec = resolve_model_spec(a.model)
 cfg = argparse.Namespace(device="cpu", trust_checkpoint=False, use_amp=False)
 apply_model_config(cfg, spec)
 cfg.checkpoint_path = resolve_checkpoint_path(spec)
-model = load_model(cfg).eval()
+
+model = MAIA3Model(cfg)
+ckpt = torch.load(cfg.checkpoint_path, map_location="cpu", weights_only=True)
+sd = ckpt["model_state_dict"] if isinstance(ckpt, dict) and "model_state_dict" in ckpt else ckpt
+renamed = {k.replace("smolgen", "gab"): v for k, v in sd.items()}
+missing, unexpected = model.load_state_dict(renamed, strict=False)
+print("missing keys:", missing)
+print("unexpected keys:", unexpected)
+bad_missing = [k for k in missing if "rpe_factorizer" not in k]
+assert not bad_missing, f"Missing model weights: {bad_missing}"
+model.eval()
 
 torch.manual_seed(0)
 tok1 = torch.randn(1, 64, 12 * cfg.history + 1)
