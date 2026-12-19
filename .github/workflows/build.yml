@@ -14,47 +14,72 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
-        with: { python-version: '3.11' }
-      - run: python patch.py .
-      - uses: actions/checkout@v4
         with:
-          repository: CSSLab/maia3
-          ref: 1e13597
-          path: maia3
+          python-version: '3.11'
+
+      - run: python patch.py .
+
+      - name: Clone maia3
+        run: |
+          git clone https://github.com/CSSLab/maia3.git maia3
+          git -C maia3 checkout 1e13597
+
       - run: pip install --index-url https://download.pytorch.org/whl/cpu torch
       - run: pip install chess numpy onnx onnxruntime huggingface_hub
-      - run: python tools/export_onnx.py --model "${{ inputs.model || 'maia3-5m' }}" --out maia3.onnx
+
+      - name: Export ONNX model
+        run: python tools/export_onnx.py --model "${{ inputs.model || 'maia3-5m' }}" --out maia3.onnx
         env:
           PYTHONPATH: ${{ github.workspace }}/maia3
+
       - uses: actions/upload-artifact@v4
-        with: { name: maia3-onnx, path: maia3.onnx }
+        with:
+          name: maia3-onnx
+          path: maia3.onnx
 
   apk:
     needs: export
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
           name: maia3-onnx
           path: DroidFishApp/src/main/assets
+
+      - run: ls -lh DroidFishApp/src/main/assets/maia3.onnx
+
       - uses: actions/setup-python@v5
-        with: { python-version: '3.11' }
+        with:
+          python-version: '3.11'
+
       - run: python patch.py .
-      - run: mv DroidFishApp/src/main/assets/maia3.onnx DroidFishApp/src/main/assets/maia3.onnx.tmp && mv DroidFishApp/src/main/assets/maia3.onnx.tmp DroidFishApp/src/main/assets/maia3.onnx
+
       - name: Set up JDK 17 for Android SDK
         uses: actions/setup-java@v4
-        with: { distribution: temurin, java-version: '17' }
+        with:
+          distribution: temurin
+          java-version: '17'
+
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
+
       - run: sdkmanager "platforms;android-28" "build-tools;30.0.3" "ndk;23.1.7779620"
+
       - name: Set up JDK 11 for Gradle
         uses: actions/setup-java@v4
-        with: { distribution: temurin, java-version: '11' }
-      - run: |
+        with:
+          distribution: temurin
+          java-version: '11'
+
+      - name: Build Debug APK
+        run: |
           chmod +x gradlew
           ./gradlew :DroidFishApp:assembleDebug --no-daemon --stacktrace -Dorg.gradle.jvmargs=-Xmx3g
+
       - uses: actions/upload-artifact@v4
         with:
           name: apk
