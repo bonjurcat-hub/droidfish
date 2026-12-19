@@ -43,7 +43,7 @@ def sub(t, old, new):
 def resub(t, pat, new, flags=0):
     if new in t:
         return t
-    out, n = re.subn(pat, new, t, flags=flags)
+    out, n = re.subn(pat, lambda m: new, t, flags=flags)
     if n == 0:
         sys.exit(f"NOT FOUND (re): {pat[:80]}")
     return out
