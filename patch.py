@@ -2569,7 +2569,7 @@ f1 = tokenize_board(b1)
 for label, seq in [("startpos x8", [f0] * 8),
                    ("1.e4 x8", [f1] * 8),
                    ("startpos x7 + 1.e4", [f0] * 7 + [f1])]:
-    tx = torch.cat([torch.cat(seq, dim=1), torch.zeros(1, 64, 1)], dim=2)
+    tx = torch.cat([torch.cat(seq, dim=1).unsqueeze(0), torch.zeros(1, 64, 1)], dim=2)
     with torch.no_grad():
         _, lv, _ = model(tx, elo1, elo1)
     pt_p = [round(v, 4) for v in torch.softmax(lv[0].float(), dim=-1).tolist()]
