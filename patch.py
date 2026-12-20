@@ -606,6 +606,41 @@ t = sub(
     '            }\n'
     '            if (havePvData) {',
 )
+t = sub(
+    t,
+    '        public static SearchRequest searchRequest(int id, long now,\n'
+    '                                                  Position prevPos, ArrayList<Move> mList,\n'
+    '                                                  Position currPos, boolean drawOffer,\n'
+    '                                                  int wTime, int bTime, int wInc, int bInc, int movesToGo,\n'
+    '                                                  boolean ponderEnabled, Move ponderMove,\n'
+    '                                                  String engine, int elo) {\n'
+    '            SearchRequest sr = new SearchRequest();',
+    '        public static SearchRequest searchRequest(int id, long now,\n'
+    '                                                  Position prevPos, ArrayList<Move> mList,\n'
+    '                                                  Position currPos, boolean drawOffer,\n'
+    '                                                  int wTime, int bTime, int wInc, int bInc, int movesToGo,\n'
+    '                                                  boolean ponderEnabled, Move ponderMove,\n'
+    '                                                  String engine, int elo) {\n'
+    '            return searchRequest(id, now, prevPos, mList, currPos, drawOffer,\n'
+    '                                 wTime, bTime, wInc, bInc, movesToGo,\n'
+    '                                 ponderEnabled, ponderMove, engine, elo, 1);\n'
+    '        }\n'
+    '\n'
+    '        public static SearchRequest searchRequest(int id, long now,\n'
+    '                                                  Position prevPos, ArrayList<Move> mList,\n'
+    '                                                  Position currPos, boolean drawOffer,\n'
+    '                                                  int wTime, int bTime, int wInc, int bInc, int movesToGo,\n'
+    '                                                  boolean ponderEnabled, Move ponderMove,\n'
+    '                                                  String engine, int elo, int numPV) {\n'
+    '            SearchRequest sr = new SearchRequest();',
+)
+t = sub(
+    t,
+    '            sr.elo = elo;\n'
+    '            sr.numPV = 1;',
+    '            sr.elo = elo;\n'
+    '            sr.numPV = Math.max(1, numPV);',
+)
 save(p, o, t, "DroidComputerPlayer.java")
 
 # ---------- 7. DroidChessController.java (dual persistent engines) ----------
@@ -996,14 +1031,12 @@ t = sub(
     '            }',
     '                if (currHash > 0)\n'
     '                    statStrTmp.append(String.format(Locale.US, " h:%d", currHash / 10));\n'
-    '                if (gameMode != null && gameMode.analysisMode()) {\n'
-    '                    DroidComputerPlayer cp = forBlack ? computerPlayerBlack : computerPlayer;\n'
-    '                    if (cp != null) {\n'
-    '                        boolean swapWL = !whiteMove && gui.whiteBasedScores();\n'
-    '                        String extra = cp.getExtraStatsStr(swapWL);\n'
-    '                        if (!extra.isEmpty())\n'
-    '                            statStrTmp.append(extra);\n'
-    '                    }\n'
+    '                DroidComputerPlayer cp = forBlack ? computerPlayerBlack : computerPlayer;\n'
+    '                if (cp != null) {\n'
+    '                    boolean swapWL = !whiteMove && gui.whiteBasedScores();\n'
+    '                    String extra = cp.getExtraStatsStr(swapWL);\n'
+    '                    if (!extra.isEmpty())\n'
+    '                        statStrTmp.append(extra);\n'
     '                }\n'
     '            }',
 )
@@ -1096,7 +1129,7 @@ t = resub(
     '                            searchId, now, ph.first, ph.second, currPos,\n'
     '                            game.haveDrawOffer(),\n'
     '                            wTime, bTime, wInc, bInc, movesToGo,\n'
-    '                            false, null, moverEng, getEloToUse(!wtm));\n'
+    '                            false, null, moverEng, getEloToUse(!wtm), numPV);\n'
     '                    mover.queueSearchRequest(sr);\n'
     '                }\n'
     '                if (!waiter.computerLoaded())\n'
@@ -1137,7 +1170,7 @@ t = resub(
     '                        game.haveDrawOffer(),\n'
     '                        wTime, bTime, wInc, bInc, movesToGo,\n'
     '                        gui.ponderMode(), fPonderMove,\n'
-    '                        engineForSide(wtm ^ (fPonderMove != null)), getEloToUse(false));\n'
+    '                        engineForSide(wtm ^ (fPonderMove != null)), getEloToUse(false), numPV);\n'
     '                computerPlayer.queueSearchRequest(sr);\n'
     '            } else {\n'
     '                computerPlayer.queueStartEngine(searchId, engine);\n'
@@ -1206,6 +1239,21 @@ t = sub(
     '            } else if (computerPlayer != null) {\n'
     '                st = computerPlayer.getSearchType();\n'
     '            }',
+)
+t = sub(
+    t,
+    '    public final synchronized int maxPV() {\n'
+    '        if (computerPlayer == null)\n'
+    '            return 1;\n'
+    '        return computerPlayer.getMaxPV();\n'
+    '    }',
+    '    public final synchronized int maxPV() {\n'
+    '        if (useDualEngines() && game != null && !game.currPos().whiteMove && computerPlayerBlack != null)\n'
+    '            return computerPlayerBlack.getMaxPV();\n'
+    '        if (computerPlayer == null)\n'
+    '            return 1;\n'
+    '        return computerPlayer.getMaxPV();\n'
+    '    }',
 )
 save(p, o, t, "DroidChessController.java")
 
@@ -1533,6 +1581,7 @@ t = resub(
     '        final int SET_OPTS_BLACK      = 3;\n'
     '        final int SWAP_ENGINES        = 4;\n'
     '        final int CONFIG_NET_ENGINE   = 5;\n'
+    '        final int SET_MULTIPV         = 6;\n'
     '        boolean twoComp = ctrl.getGameMode().getModeNr() == GameMode.TWO_COMPUTERS;\n'
     '        List<String> lst = new ArrayList<>();\n'
     '        final List<Integer> actions = new ArrayList<>();\n'
@@ -1554,6 +1603,9 @@ t = resub(
     '                lst.add(getString(R.string.set_engine_options));\n'
     '                actions.add(SET_OPTS_WHITE);\n'
     '            }\n'
+    '        }\n'
+    '        if (ctrl.maxPV() > 1) {\n'
+    '            lst.add(getString(R.string.num_variations)); actions.add(SET_MULTIPV);\n'
     '        }\n'
     '        lst.add(getString(R.string.configure_network_engine)); actions.add(CONFIG_NET_ENGINE);\n'
     '        AlertDialog.Builder builder = new AlertDialog.Builder(this);\n'
@@ -1585,6 +1637,9 @@ t = resub(
     '                }\n'
     '                break;\n'
     '            }\n'
+    '            case SET_MULTIPV:\n'
+    '                new MultiPVSet().multiPVDialog(Math.min(Math.max(numPV, 1), ctrl.maxPV()), ctrl.maxPV());\n'
+    '                break;\n'
     '            case CONFIG_NET_ENGINE:\n'
     '                reShowDialog(NETWORK_ENGINE_DIALOG);\n'
     '                break;\n'
@@ -1654,10 +1709,66 @@ t = resub(
     r'    @Override\n    public void reportEngineName\(String engine\) \{.*?\n    \}',
     '    @Override\n'
     '    public void reportEngineName(String engine) {\n'
-    '        // No Toast here: repeated bottom Toasts block screen touches on Android.\n'
-    '        // Engine names are already shown in the title bar and PGN headers.\n'
+    '        setStatusString(getString(R.string.engine) + ": " + engine);\n'
     '    }',
     flags=re.DOTALL,
+)
+t = sub(
+    t,
+    '        if (gameMode.analysisMode()) {\n'
+    '            numPV = Math.min(Math.max(numPV, 1), maxPV);\n'
+    '            if (maxPV > 1) {\n'
+    '                lst.add(getString(R.string.num_variations)); actions.add(MULTIPV_SET);\n'
+    '            }\n'
+    '        }',
+    '        numPV = Math.min(Math.max(numPV, 1), maxPV);\n'
+    '        if (maxPV > 1) {\n'
+    '            lst.add(getString(R.string.num_variations)); actions.add(MULTIPV_SET);\n'
+    '        }',
+)
+t = sub(
+    t,
+    '    private TextView status;',
+    '    private TextView status;\n'
+    '    private String lastComputerMoveNote = "";',
+)
+t = sub(
+    t,
+    '        case ALIVE:\n'
+    '            str = Integer.valueOf(s.moveNr).toString();\n'
+    '            if (s.white)\n'
+    '                str += ". " + getString(R.string.whites_move);\n'
+    '            else\n'
+    '                str += "... " + getString(R.string.blacks_move);\n'
+    '            if (s.ponder) str += " (" + getString(R.string.ponder) + ")";\n'
+    '            if (s.thinking) str += " (" + getString(R.string.thinking) + ")";\n'
+    '            if (s.analyzing) str += " (" + getString(R.string.analyzing) + ")";\n'
+    '            break;',
+    '        case ALIVE:\n'
+    '            str = Integer.valueOf(s.moveNr).toString();\n'
+    '            if (s.white)\n'
+    '                str += ". " + getString(R.string.whites_move);\n'
+    '            else\n'
+    '                str += "... " + getString(R.string.blacks_move);\n'
+    '            if (s.ponder) str += " (" + getString(R.string.ponder) + ")";\n'
+    '            if (s.thinking) str += " (" + getString(R.string.thinking) + ")";\n'
+    '            if (s.analyzing) str += " (" + getString(R.string.analyzing) + ")";\n'
+    '            if (!lastComputerMoveNote.isEmpty() && !s.thinking)\n'
+    '                str += " [" + lastComputerMoveNote + "]";\n'
+    '            break;',
+)
+t = sub(
+    t,
+    '    @Override\n'
+    '    public void movePlayed(Position pos, Move move, boolean computerMove) {',
+    '    @Override\n'
+    '    public void movePlayed(Position pos, Move move, boolean computerMove) {\n'
+    '        if (computerMove && move != null) {\n'
+    '            boolean local = !settings.getString("viewPieceType", "1").equals("0");\n'
+    '            lastComputerMoveNote = TextIO.moveToString(pos, move, false, local);\n'
+    '        } else if (!computerMove) {\n'
+    '            lastComputerMoveNote = "";\n'
+    '        }',
 )
 save(p, o, t, "DroidFish.java")
 
@@ -1745,6 +1856,7 @@ public class Maia3Engine extends UCIEngineBase {
     private int uciElo = 1500;
     private int multiPV = 3;
     private String weightsFile = "";
+    private boolean useHistory = false;
 
     private String fenStr = TextIO.startPosFEN;
     private ArrayList<String> uciMoves = new ArrayList<>();
@@ -1828,6 +1940,7 @@ public class Maia3Engine extends UCIEngineBase {
             engineToGui.printLine("option name UCI_LimitStrength type check default false");
             engineToGui.printLine("option name UCI_Elo type spin default 1500 min 0 max 5000");
             engineToGui.printLine("option name MultiPV type spin default 3 min 1 max 20");
+            engineToGui.printLine("option name UseHistory type check default false");
             engineToGui.printLine("option name Ponder type check default false");
             engineToGui.printLine("uciok");
         } else if (cmd.equals("isready")) {
@@ -1887,6 +2000,7 @@ public class Maia3Engine extends UCIEngineBase {
             else if (n.equals("uci_limitstrength")) limitStrength = v.equalsIgnoreCase("true");
             else if (n.equals("uci_elo")) uciElo = Integer.parseInt(v);
             else if (n.equals("multipv")) multiPV = Math.max(1, Math.min(20, Integer.parseInt(v)));
+            else if (n.equals("usehistory")) useHistory = v.equalsIgnoreCase("true");
             else if (n.equals("weightsfile")) weightsFile = v;
         } catch (NumberFormatException ignore) {
         }
@@ -2001,6 +2115,10 @@ public class Maia3Engine extends UCIEngineBase {
 
     private ArrayDeque<float[]> buildFrames(Position finalPos) {
         ArrayDeque<float[]> frames = new ArrayDeque<>();
+        if (!useHistory) {
+            frames.add(tokenize(finalPos));
+            return frames;
+        }
         Position p;
         try {
             p = TextIO.readFEN(fenStr);
@@ -2097,7 +2215,7 @@ public class Maia3Engine extends UCIEngineBase {
         for (Move m : cands) {
             Position p2 = new Position(pos);
             p2.makeMove(m, new UndoInfo());
-            ArrayDeque<float[]> fr = new ArrayDeque<>(frames);
+            ArrayDeque<float[]> fr = useHistory ? new ArrayDeque<>(frames) : new ArrayDeque<>(1);
             while (fr.size() >= HISTORY)
                 fr.pollFirst();
             fr.add(tokenize(p2));
@@ -2438,6 +2556,26 @@ for label, tok, elo, got in [("B=1", tok1, elo1, got1), ("B=3", tok3, elo3, got3
     diffs = [float(np.abs(x - y.detach().numpy()).max()) for x, y in zip(o, got)]
     print(f"ORT diff ({label}):", diffs)
     assert max(diffs) < 1e-3
+
+import chess
+from maia3.dataset import tokenize_board
+
+b0 = chess.Board()
+b1 = chess.Board()
+b1.push_uci("e2e4")
+f0 = tokenize_board(b0)
+f1 = tokenize_board(b1)
+
+for label, seq in [("startpos x8", [f0] * 8),
+                   ("1.e4 x8", [f1] * 8),
+                   ("startpos x7 + 1.e4", [f0] * 7 + [f1])]:
+    tx = torch.cat([torch.cat(seq, dim=1), torch.zeros(1, 64, 1)], dim=2)
+    with torch.no_grad():
+        _, lv, _ = model(tx, elo1, elo1)
+    pt_p = [round(v, 4) for v in torch.softmax(lv[0].float(), dim=-1).tolist()]
+    o = sess.run(None, {"tokens": tx.numpy(), "self_elos": elo1.numpy(), "oppo_elos": elo1.numpy()})
+    ort_p = [round(float(v), 4) for v in torch.softmax(torch.tensor(o[1][0]), dim=-1).tolist()]
+    print(f"{label} -> PT [L,D,W]: {pt_p} | ORT [L,D,W]: {ort_p}")
 '''
 write("tools/export_onnx.py", EXPORT, "tools/export_onnx.py")
 
