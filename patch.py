@@ -2610,11 +2610,12 @@ save(p, o, t, "DroidFish.java")
 # ---------- 12. DroidFishApp/src/main/res/xml/preferences.xml ----------
 p, t = load("DroidFishApp/src/main/res/xml/preferences.xml")
 o = t
-t = resub(
-    t,
+t, _n = re.subn(
     r'(android:key="bookFile"[\s\S]*?android:defaultValue=")[^"]*(")',
     r'\g<1>nobook:\g<2>',
+    t,
 )
+assert _n > 0, 'NOT FOUND: bookFile defaultValue'
 if 'android:key="proEngineOptions"' not in t:
     frag = (
         '    <PreferenceCategory android:title="Pro / Battles / Maia3">\n'
@@ -3718,3 +3719,4 @@ for label, seq in [("startpos x8", [f0] * 8),
 write("tools/export_onnx.py", EXPORT, "tools/export_onnx.py")
 
 print("\n".join(log) if log else "nothing to do")
+
