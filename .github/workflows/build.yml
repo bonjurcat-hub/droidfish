@@ -30,7 +30,7 @@ jobs:
       - run: pip install chess numpy onnx onnxruntime huggingface_hub
 
       - name: Export ONNX model
-        run: python tools/export_onnx.py --model "${{ inputs.model || 'maia3-79m' }}" --out maia3.onnx
+        run: python tools/export_onnx.py --model "${{ inputs.model || 'maia3-23m' }}" --out maia3.onnx
         env:
           PYTHONPATH: ${{ github.workspace }}/maia3
 
